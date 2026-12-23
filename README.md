@@ -42,6 +42,7 @@ Homebridge plugin to integrate August and Yale locks into HomeKit
 - **Matter** support is available when running Homebridge v2.0+ with Matter enabled:
   - The plugin uses Matter by default when Matter is available and enabled in Homebridge, and falls back to HAP otherwise.
   - Set `options.disableMatter: true` to always use HAP.
+  - In Matter mode the door open/closed sensor is not shown. Use HAP if you need it.
 
 ### Supported Devices
 
@@ -49,8 +50,8 @@ Homebridge plugin to integrate August and Yale locks into HomeKit
 - August Smart Lock Pro 3rd Gen (AUG-SL03-C02-G03-C)
 - August WiFi Smart Lock (Gen 4)
 - Yale Assure Lock (AUG-MD01)
-- Yale Assure Lock 2 (YDR410)
-- Yale Assure Lock SL (YDR256)
+- Yale Assure Lock 2 (YRD410)
+- Yale Assure Lock SL (YRD256)
 
 ### Help/About
 

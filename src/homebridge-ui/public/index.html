@@ -141,14 +141,23 @@
   <li><a href="https://github.com/homebridge-plugins/homebridge-august/wiki/Beta-Version" target="_blank">Beta Version</a></li>
   <li><a href="https://github.com/homebridge-plugins/homebridge-august/wiki/Node-Version" target="_blank">Node Version</a></li>
 </ul>
+  <h5>Features</h5>
+<ul>
+  <li><strong>Matter</strong> support is available when running Homebridge v2.0+ with Matter enabled:</li>
+  <ul>
+    <li>The plugin uses Matter by default when Matter is available and enabled in Homebridge, and falls back to HAP otherwise.</li>
+    <li>Set <code>options.disableMatter: true</code> to always use HAP.</li>
+    <li>In Matter mode the door open/closed sensor is not shown. Use HAP if you need it.</li>
+  </ul>
+</ul>
   <h5>Supported Devices</h5>
 <ul>
   <li>August Smart Lock (AUG-SL04-C03-N04)</li>
   <li>August Smart Lock Pro 3rd Gen (AUG-SL03-C02-G03-C)</li>
   <li>August WiFi Smart Lock (Gen 4)</li>
   <li>Yale Assure Lock (AUG-MD01)</li>
-  <li>Yale Assure Lock 2 (YDR410)</li>
-  <li>Yale Assure Lock SL (YDR256)</li>
+  <li>Yale Assure Lock 2 (YRD410)</li>
+  <li>Yale Assure Lock SL (YRD256)</li>
 </ul>
   <h5>Help/About</h5>
 <ul>
