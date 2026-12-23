@@ -4,6 +4,7 @@
 
 - chore(deps): dependency updates
 - fix(build): list the node.js types in tsconfig, a dependency stopped loading them
+- docs: correct the yale model codes and describe matter mode
 
 ## v3.5.1 (2026-11-14)
 
