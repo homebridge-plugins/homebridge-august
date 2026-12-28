@@ -96,6 +96,35 @@ describe('augustPlatform', () => {
     }))
   })
 
+  it.each([
+    ['no account', undefined, 'Missing Credentials'],
+    ['no email or phone number', {}, 'Missing August ID (E-mail/Phone Number)'],
+    [
+      'no password',
+      { augustId: 'test@example.com' },
+      'Missing August Password',
+    ],
+  ])('starts with %s, and says what to do', async (_name, credentials, message) => {
+    const rejected = vi.fn()
+    process.on('unhandledRejection', rejected)
+    try {
+      platform = new AugustPlatform(mockLog, { platform: 'August', credentials } as any, mockApi)
+      const discover = vi.spyOn(platform, 'discoverDevices')
+      const launched = vi.mocked(mockApi.on).mock.calls.find(([event]) => (event as string) === 'didFinishLaunching')![1] as () => Promise<void>
+      await launched()
+      // An unhandled error is only reported after the current work is done
+      await new Promise(resolve => setTimeout(resolve, 10))
+
+      expect(rejected).not.toHaveBeenCalled()
+      expect(mockLog.error).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(mockLog.error).mock.calls[0].join(' ')).toContain(message)
+      expect(discover).not.toHaveBeenCalled()
+      expect(writeFileSync).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', rejected)
+    }
+  })
+
   it('should normalize Canadian country code to US for API compatibility', async () => {
     const config: AugustPlatformConfig = {
       platform: 'August',

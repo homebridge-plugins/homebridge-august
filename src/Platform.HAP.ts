@@ -99,17 +99,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
     this.getVersion()
 
     // Finish initializing the platform
-    this.debugLog(`Finished initializing platform: ${config.name}`);
-
-    // verify the config
-    (async () => {
-      try {
-        this.verifyConfig()
-        this.debugLog('Config OK')
-      } catch (e: any) {
-        await this.errorLog(`Verify Config, Error Message: ${e.message ?? e}, Submit Bugs Here: https://bit.ly/august-bug-report`)
-      }
-    })()
+    this.debugLog(`Finished initializing platform: ${config.name}`)
 
     // When this event is fired it means Homebridge has restored all cached accessories from disk.
     // Dynamic Platform plugins should only register new accessories after this event was fired,
@@ -123,6 +113,16 @@ export class AugustPlatform implements DynamicPlatformPlugin {
 
     this.api.on('didFinishLaunching', async () => {
       await this.debugLog('Executed didFinishLaunching callback')
+
+      // Without an account there is nothing to connect to
+      try {
+        this.verifyConfig()
+        await this.debugLog('Config OK')
+      } catch (e: any) {
+        await this.errorLog(`${e.message ?? e}. Add your August account in the plugin settings and restart Homebridge.`)
+        return
+      }
+
       // run the method to discover / register your devices as accessories
 
       if (this.config.credentials?.isValidated === false || this.config.credentials?.isValidated === undefined) {
@@ -158,7 +158,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
   /**
    * Verify the config passed to the plugin is valid
    */
-  async verifyConfig() {
+  verifyConfig(): void {
     if (!this.config.credentials) {
       throw new Error('Missing Credentials')
     } else {

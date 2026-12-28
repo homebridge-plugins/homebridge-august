@@ -1,3 +1,9 @@
+## v3.5.3 (Pending Release)
+
+### Changed
+
+- fix: start without an account in the settings, instead of stopping homebridge
+
 ## v3.5.2 (2026-12-27)
 
 ### Changed
