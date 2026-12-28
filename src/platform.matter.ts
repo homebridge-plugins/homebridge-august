@@ -208,11 +208,11 @@ export class AugustMatterPlatform extends AugustPlatform {
                 client => client.lock(device.lockId),
                 { throwOnOffline: true },
               )
-              await this.successLog(`Matter: Locked ${displayName}`)
-              await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState: matterApi.types.DoorLock.LockState.Locked })
             } catch (e: any) {
-              await this.errorLog(`Matter: lockDoor failed: ${e.message ?? e}`)
+              throw this.commandError('lockDoor', displayName, e)
             }
+            await this.successLog(`Matter: Locked ${displayName}`)
+            await this.pushCommandedState(uuid, matterApi, matterApi.types.DoorLock.LockState.Locked)
           },
           unlockDoor: async () => {
             try {
@@ -225,11 +225,11 @@ export class AugustMatterPlatform extends AugustPlatform {
                 client => client.unlock(device.lockId),
                 { throwOnOffline: true },
               )
-              await this.successLog(`Matter: Unlocked ${displayName}`)
-              await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState: matterApi.types.DoorLock.LockState.Unlocked })
             } catch (e: any) {
-              await this.errorLog(`Matter: unlockDoor failed: ${e.message ?? e}`)
+              throw this.commandError('unlockDoor', displayName, e)
             }
+            await this.successLog(`Matter: Unlocked ${displayName}`)
+            await this.pushCommandedState(uuid, matterApi, matterApi.types.DoorLock.LockState.Unlocked)
           },
         },
       },
@@ -260,6 +260,28 @@ export class AugustMatterPlatform extends AugustPlatform {
 
     // Start polling for periodic status refresh (fires immediately at 0ms for accurate initial state)
     this.startMatterStatusPolling(device, uuid, matterApi)
+  }
+
+  /**
+   * The error a failed command handler throws. Homebridge logs it, tells the
+   * controller that the command failed and leaves lockState as it was, so it is
+   * not logged here as well. Only the message goes along: Homebridge logs the
+   * whole error object, and one from the August API can hold request details.
+   */
+  private commandError(command: string, displayName: string, e: any): Error {
+    return new Error(`Matter: ${command} failed for ${displayName}: ${e?.message ?? e}`)
+  }
+
+  /**
+   * Push the state a command led to. The lock has already moved by now, so a
+   * problem here must not report the command as failed.
+   */
+  private async pushCommandedState(uuid: string, matterApi: MatterAPI, lockState: number): Promise<void> {
+    try {
+      await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
+    } catch (e: any) {
+      await this.errorLog(`Matter: updateAccessoryState failed: ${e.message ?? e}`)
+    }
   }
 
   /**

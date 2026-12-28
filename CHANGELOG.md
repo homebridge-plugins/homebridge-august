@@ -3,6 +3,7 @@
 ### Changed
 
 - docs: use the new certified by homebridge badge in the readme
+- fix(matter): tell the home app when a lock or unlock command failed
 
 ## v3.5.3 (2026-12-28)
 

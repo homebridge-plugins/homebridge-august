@@ -7,6 +7,7 @@ import type { API, Logging, MatterAccessory, PlatformAccessory } from 'homebridg
 import type { AugustPlatformConfig } from '../src/settings.js'
 
 import { readFileSync } from 'node:fs'
+import { inspect } from 'node:util'
 
 import August from 'august-yale'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -338,6 +339,76 @@ describe('augustMatterPlatform', () => {
 
       const registeredAccessory = mockMatterApi.registerPlatformAccessories.mock.calls[0][2][0] as MatterAccessory
       expect(registeredAccessory.clusters?.doorLock?.lockState).toBe(0)
+    })
+  })
+
+  describe('lock and unlock commands', () => {
+    const device = { lockId: 'lock-abc', LockName: 'Front Door', hide_device: false } as any
+
+    async function setup() {
+      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
+      // Polling and events push states of their own.
+      ;(platform as any).startMatterStatusPolling = vi.fn()
+      ;(platform as any).subscribeAugustMatter = vi.fn()
+      platform.augustCredentials = vi.fn()
+      const client = {
+        lock: vi.fn(async () => {}),
+        unlock: vi.fn(async () => {}),
+      }
+      const execute = vi.fn(async (_label: string, fn: (c: any) => Promise<unknown>) => fn(client))
+      ;(platform as any).connectivity = { execute }
+      await (platform as any).Lock(device)
+      const { handlers } = mockMatterApi.registerPlatformAccessories.mock.calls[0][2][0]
+      return { client, execute, handlers: handlers.doorLock }
+    }
+
+    it.each([
+      ['lockDoor', 'lock', 1],
+      ['unlockDoor', 'unlock', 2],
+    ] as const)('%s succeeds and pushes the new state', async (command, method, lockState) => {
+      const { client, handlers } = await setup()
+
+      await expect(handlers[command]()).resolves.toBeUndefined()
+
+      expect(client[method]).toHaveBeenCalledWith('lock-abc')
+      expect(mockMatterApi.updateAccessoryState).toHaveBeenCalledWith('matter-uuid-lock-abc', 'doorLock', { lockState })
+    })
+
+    it.each([
+      ['lockDoor', 'lock'],
+      ['unlockDoor', 'unlock'],
+    ] as const)('%s passes a failure on, without a new state', async (command, method) => {
+      const { client, handlers } = await setup()
+      const apiError = Object.assign(new Error('bridge is offline'), {
+        headers: { 'x-august-access-token': 'secret' },
+      })
+      client[method].mockRejectedValueOnce(apiError)
+
+      const error = await handlers[command]().catch((e: unknown) => e)
+
+      expect(error).toBeInstanceOf(Error)
+      expect(error.message).toBe(`Matter: ${command} failed for Front Door: bridge is offline`)
+      // Homebridge prints the whole error, so the request must not be in it.
+      expect(inspect(error)).not.toContain('secret')
+      expect(mockMatterApi.updateAccessoryState).not.toHaveBeenCalled()
+      expect(mockLog.success).not.toHaveBeenCalled()
+      // Homebridge logs what a handler throws, so the plugin does not.
+      expect(mockLog.error).not.toHaveBeenCalled()
+    })
+
+    it.each(['lockDoor', 'unlockDoor'] as const)('%s fails when there is no connection yet', async (command) => {
+      const { handlers } = await setup()
+      ;(platform as any).connectivity = undefined
+
+      await expect(handlers[command]()).rejects.toThrow('Connectivity not initialized')
+    })
+
+    it.each(['lockDoor', 'unlockDoor'] as const)('%s does not fail when only the state push did', async (command) => {
+      const { handlers } = await setup()
+      mockMatterApi.updateAccessoryState.mockRejectedValueOnce(new Error('not registered'))
+
+      await expect(handlers[command]()).resolves.toBeUndefined()
+      expect(mockLog.error).toHaveBeenCalledWith('Matter: updateAccessoryState failed: not registered')
     })
   })
 
