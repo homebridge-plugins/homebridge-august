@@ -69,6 +69,7 @@ export class AugustMatterPlatform extends AugustPlatform {
    */
   override async configureAccessory(accessory: PlatformAccessory): Promise<void> {
     this.log.debug(`Staging cached HAP accessory for deferred cleanup: ${accessory.displayName}`)
+    this.guardRestoredAccessory(accessory)
     this.pendingHapCleanup.set(accessory.UUID, accessory)
   }
 

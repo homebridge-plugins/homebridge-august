@@ -81,6 +81,7 @@ describe('augustMatterPlatform', () => {
         uuid: {
           generate: vi.fn(() => 'hap-uuid'),
         },
+        Service: {},
       },
       user: {
         configPath: vi.fn(() => '/mock/config.json'),
@@ -134,6 +135,7 @@ describe('augustMatterPlatform', () => {
       const hapAccessory = {
         UUID: 'hap-uuid-1',
         displayName: 'Front Door',
+        getService: () => undefined,
       } as unknown as PlatformAccessory
 
       await platform.configureAccessory(hapAccessory)
@@ -159,6 +161,7 @@ describe('augustMatterPlatform', () => {
       const hapAccessory = {
         UUID: 'matter-uuid-lock-abc',
         displayName: 'Front Door',
+        getService: () => undefined,
       } as unknown as PlatformAccessory
       await platform.configureAccessory(hapAccessory)
 
@@ -178,6 +181,7 @@ describe('augustMatterPlatform', () => {
       const hapAccessory = {
         UUID: 'hap-uuid-2',
         displayName: 'Back Door',
+        getService: () => undefined,
       } as unknown as PlatformAccessory
 
       await platform.configureAccessory(hapAccessory)
@@ -694,8 +698,16 @@ describe('augustMatterPlatform', () => {
       platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
 
       // Stage two HAP accessories from a previous session
-      const orphanedHap1 = { UUID: 'hap-orphan-1', displayName: 'Removed Lock 1' } as unknown as PlatformAccessory
-      const orphanedHap2 = { UUID: 'hap-orphan-2', displayName: 'Removed Lock 2' } as unknown as PlatformAccessory
+      const orphanedHap1 = {
+        UUID: 'hap-orphan-1',
+        displayName: 'Removed Lock 1',
+        getService: () => undefined,
+      } as unknown as PlatformAccessory
+      const orphanedHap2 = {
+        UUID: 'hap-orphan-2',
+        displayName: 'Removed Lock 2',
+        getService: () => undefined,
+      } as unknown as PlatformAccessory
       await platform.configureAccessory(orphanedHap1)
       await platform.configureAccessory(orphanedHap2)
 
@@ -740,7 +752,11 @@ describe('augustMatterPlatform', () => {
       // basis used to remove every one of the owner's locks from HomeKit.
       platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
 
-      const staged = { UUID: 'hap-staged', displayName: 'My Front Door' } as unknown as PlatformAccessory
+      const staged = {
+        UUID: 'hap-staged',
+        displayName: 'My Front Door',
+        getService: () => undefined,
+      } as unknown as PlatformAccessory
       await platform.configureAccessory(staged)
 
       const baseProto = Object.getPrototypeOf(Object.getPrototypeOf(platform))
@@ -757,8 +773,16 @@ describe('augustMatterPlatform', () => {
 
       // One lock that will be migrated (has matching active lock in account)
       // and one orphan that no longer exists in the account
-      const migrated = { UUID: 'hap-migrated', displayName: 'Still Active' } as unknown as PlatformAccessory
-      const orphan = { UUID: 'hap-orphan', displayName: 'Deleted From Account' } as unknown as PlatformAccessory
+      const migrated = {
+        UUID: 'hap-migrated',
+        displayName: 'Still Active',
+        getService: () => undefined,
+      } as unknown as PlatformAccessory
+      const orphan = {
+        UUID: 'hap-orphan',
+        displayName: 'Deleted From Account',
+        getService: () => undefined,
+      } as unknown as PlatformAccessory
       await platform.configureAccessory(migrated)
       await platform.configureAccessory(orphan)
 

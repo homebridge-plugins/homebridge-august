@@ -10,7 +10,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 
 import August from 'august-yale'
 
-import { ConnectivityManager } from './connectivity-manager.js'
+import { BACKOFF_SCHEDULE_MS, ConnectivityManager } from './connectivity-manager.js'
 import { LockMechanism } from './devices/lock.js'
 import { redactConfig } from './redact.js'
 import { MAX_TIMER_MS, PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
@@ -65,6 +65,14 @@ export class AugustPlatform implements DynamicPlatformPlugin {
   // than N (one per lock) — and short-circuiting on the first failure
   // avoids hammering the API while it's clearly unreachable.
   private pollTimer?: ReturnType<typeof setTimeout>
+
+  // Waiting to look for the locks again, after August could not be reached
+  private discoveryRetryTimer?: ReturnType<typeof setTimeout>
+  private discoveryRetries = 0
+  private lastDiscoveryError?: string
+  // Set when the last search for the locks failed or gave none
+  private discoveryFailed = false
+  private isShutDown = false
 
   // Cached normalized credentials for performance
   private normalizedCredentialsCache?: credentials
@@ -134,12 +142,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
         }
       } else {
         await this.debugWarnLog(`Config Credentials: ${JSON.stringify(redactConfig(this.config.credentials))}`)
-        try {
-          await this.discoverDevices()
-          this.startPolling()
-        } catch (e: any) {
-          await this.errorLog(`Validated, Discover Devices: ${e.message ?? e}`)
-        }
+        await this.startDevices('Validated')
       }
     })
   }
@@ -151,8 +154,88 @@ export class AugustPlatform implements DynamicPlatformPlugin {
   async configureAccessory(accessory: PlatformAccessory): Promise<void> {
     await this.debugLog(`Loading accessory from cache: ${accessory.displayName}`)
 
+    this.guardRestoredAccessory(accessory)
+
     // add the restored accessory to the accessories cache so we can track if it has already been registered
     this.accessories.push(accessory)
+  }
+
+  /**
+   * Handlers for a restored lock, until LockMechanism replaces them with its own.
+   * Without any, HomeKit accepts a lock command that nothing sends to the lock,
+   * and shows the last known state as if it were current.
+   */
+  protected guardRestoredAccessory(accessory: PlatformAccessory): void {
+    const { Characteristic, HapStatusError, HAPStatus, Service } = this.api.hap
+    const noResponse = () => new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    const lock = accessory.getService(Service.LockMechanism)
+    const states = [
+      lock?.getCharacteristic(Characteristic.LockCurrentState),
+      lock?.getCharacteristic(Characteristic.LockTargetState),
+      accessory.getService(Service.ContactSensor)?.getCharacteristic(Characteristic.ContactSensorState),
+    ]
+    for (const state of states) {
+      state?.onGet(() => {
+        if (this.discoveryFailed) {
+          throw noResponse()
+        }
+        return state.value
+      })
+    }
+    lock?.getCharacteristic(Characteristic.LockTargetState).onSet(() => {
+      throw noResponse()
+    })
+  }
+
+  /**
+   * Find the locks and start to poll them. When August cannot be reached, for
+   * example because Homebridge started before the internet was back, try again
+   * with growing waits.
+   */
+  private async startDevices(step: string): Promise<void> {
+    try {
+      await this.discoverDevices()
+      this.discoveryFailed = !this.discoveryReturnedDevices
+      this.discoveryRetries = 0
+      this.lastDiscoveryError = undefined
+      if (!this.isShutDown) {
+        this.startPolling()
+      }
+    } catch (e: any) {
+      this.discoveryFailed = true
+      const message = `${step}, Discover Devices: ${e.message ?? e}`
+      if (this.isShutDown || !this.canRetryDiscovery(e)) {
+        await this.errorLog(message)
+        return
+      }
+
+      const wait = BACKOFF_SCHEDULE_MS[Math.min(this.discoveryRetries++, BACKOFF_SCHEDULE_MS.length - 1)]
+      clearTimeout(this.discoveryRetryTimer)
+      this.discoveryRetryTimer = setTimeout(() => void this.startDevices(step), wait)
+
+      // The same error again only goes to the debug log, an outage can be long
+      const text = `${message}. Trying again in ${wait / 1000} seconds.`
+      if (message === this.lastDiscoveryError) {
+        await this.debugLog(text)
+      } else {
+        this.lastDiscoveryError = message
+        await this.errorLog(text)
+      }
+    }
+  }
+
+  /**
+   * Only a failed request for the list of locks is tried again:
+   * - once there is a list, some locks can be set up already
+   * - after a 401 the account needs a new code, and each try would send one
+   * - any other 4xx is a refusal, like a wrong password, that a retry repeats
+   */
+  private canRetryDiscovery(e: any): boolean {
+    if (this.discoveryReturnedDevices || !this.config.credentials?.isValidated) {
+      return false
+    }
+    const statusCode = e?.cause?.statusCode ?? 0
+    return statusCode < 400 || statusCode >= 500 || statusCode === 408 || statusCode === 429
   }
 
   /**
@@ -207,12 +290,8 @@ export class AugustPlatform implements DynamicPlatformPlugin {
       if (!isValidated) {
         this.debugErrorLog('Validate Code is Invalid, Please Check Your Code and Restart Homebridge.')
       } else {
-        try {
-          await this.discoverDevices()
-          await this.debugWarnLog(`isValidated: ${this.config.credentials?.isValidated}`)
-        } catch (e: any) {
-          await this.errorLog(`Validate, Discover Devices: ${e.message ?? e}`)
-        }
+        await this.startDevices('Validate')
+        await this.debugWarnLog(`isValidated: ${this.config.credentials?.isValidated}`)
       }
     } else {
       // load in the current config
@@ -586,7 +665,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
         }
       } else {
         // Re-throw other errors with more context
-        throw new Error(`Failed to discover devices: ${errorMessage}`)
+        throw new Error(`Failed to discover devices: ${errorMessage}`, { cause: error })
       }
     }
   }
@@ -698,6 +777,8 @@ export class AugustPlatform implements DynamicPlatformPlugin {
    */
   /** Stop everything this platform started. The Matter platform extends this. */
   protected shutdownPlatform(): void {
+    this.isShutDown = true
+    clearTimeout(this.discoveryRetryTimer)
     if (this.pollTimer) {
       clearTimeout(this.pollTimer)
       this.pollTimer = undefined

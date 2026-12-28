@@ -54,7 +54,7 @@ export type ConnectivityState = 'healthy' | 'degraded' | 'offline' | 'recovering
  * Capped at 5 minutes; ±10% jitter is applied at use to avoid synchronized
  * probes across instances during ISP-level events.
  */
-const BACKOFF_SCHEDULE_MS = [
+export const BACKOFF_SCHEDULE_MS = [
   5_000,
   10_000,
   20_000,
