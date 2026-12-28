@@ -1,3 +1,9 @@
+## v3.5.4 (Pending Release)
+
+### Changed
+
+- docs: use the new certified by homebridge badge in the readme
+
 ## v3.5.3 (2026-12-28)
 
 ### Changed
