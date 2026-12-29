@@ -253,4 +253,47 @@ describe('august cannot be reached at startup', () => {
     await expect(door.handleGetRequest()).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
     await expect(target.handleSetRequest(UNSECURED)).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
   })
+
+  it.each([
+    [
+      'is no longer in the account',
+      () => vi.mocked(August.details).mockResolvedValue(locks[1] as any),
+    ],
+    [
+      'waits for a verification code',
+      () => {
+        platform.config.credentials!.isValidated = false
+      },
+    ],
+    [
+      'has no account in the settings',
+      () => {
+        platform.config.credentials = undefined
+      },
+    ],
+    [
+      'could not be set up',
+      () => {
+        vi.mocked(August.details).mockResolvedValue(locks as any)
+        vi.mocked(LockMechanism).mockImplementationOnce(() => {
+          throw new Error('setup failed')
+        })
+      },
+    ],
+  ])('shows a restored lock that %s as no response, and keeps it', async (_name, prepare) => {
+    prepare()
+    const accessory = restoredLock()
+    await platform.configureAccessory(accessory as any)
+    await listeners.didFinishLaunching()
+
+    const lock = accessory.getService(Service.LockMechanism)!
+    for (const state of [
+      lock.getCharacteristic(Characteristic.LockCurrentState),
+      lock.getCharacteristic(Characteristic.LockTargetState),
+      accessory.getService(Service.ContactSensor)!.getCharacteristic(Characteristic.ContactSensorState),
+    ]) {
+      await expect(state.handleGetRequest()).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+    }
+    expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
+  })
 })

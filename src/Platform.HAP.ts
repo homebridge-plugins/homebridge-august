@@ -70,8 +70,8 @@ export class AugustPlatform implements DynamicPlatformPlugin {
   private discoveryRetryTimer?: ReturnType<typeof setTimeout>
   private discoveryRetries = 0
   private lastDiscoveryError?: string
-  // Set when the last search for the locks failed or gave none
-  private discoveryFailed = false
+  // Set once the first try to set up the locks is over, whether it worked or not
+  private setupTried = false
   private isShutDown = false
 
   // Cached normalized credentials for performance
@@ -128,6 +128,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
         await this.debugLog('Config OK')
       } catch (e: any) {
         await this.errorLog(`${e.message ?? e}. Add your August account in the plugin settings and restart Homebridge.`)
+        this.setupTried = true
         return
       }
 
@@ -144,6 +145,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
         await this.debugWarnLog(`Config Credentials: ${JSON.stringify(redactConfig(this.config.credentials))}`)
         await this.startDevices('Validated')
       }
+      this.setupTried = true
     })
   }
 
@@ -163,7 +165,9 @@ export class AugustPlatform implements DynamicPlatformPlugin {
   /**
    * Handlers for a restored lock, until LockMechanism replaces them with its own.
    * Without any, HomeKit accepts a lock command that nothing sends to the lock,
-   * and shows the last known state as if it were current.
+   * and shows the last known state as if it were current. That state is only
+   * given out while the locks are being set up. A lock that still has these
+   * handlers after that is one that the plugin knows nothing about.
    */
   protected guardRestoredAccessory(accessory: PlatformAccessory): void {
     const { Characteristic, HapStatusError, HAPStatus, Service } = this.api.hap
@@ -176,7 +180,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
     ]
     for (const state of states) {
       state?.onGet(() => {
-        if (this.discoveryFailed) {
+        if (this.setupTried) {
           throw noResponse()
         }
         return state.value
@@ -195,14 +199,12 @@ export class AugustPlatform implements DynamicPlatformPlugin {
   private async startDevices(step: string): Promise<void> {
     try {
       await this.discoverDevices()
-      this.discoveryFailed = !this.discoveryReturnedDevices
       this.discoveryRetries = 0
       this.lastDiscoveryError = undefined
       if (!this.isShutDown) {
         this.startPolling()
       }
     } catch (e: any) {
-      this.discoveryFailed = true
       const message = `${step}, Discover Devices: ${e.message ?? e}`
       if (this.isShutDown || !this.canRetryDiscovery(e)) {
         await this.errorLog(message)
