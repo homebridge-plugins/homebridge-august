@@ -221,48 +221,8 @@ export class AugustMatterPlatform extends AugustPlatform {
       },
       handlers: {
         doorLock: {
-          lockDoor: async () => {
-            try {
-              await this.augustCredentials()
-              if (!this.connectivity) {
-                throw new Error('Connectivity not initialized')
-              }
-              await this.connectivity.execute(
-                `Matter lockDoor ${device.lockId}`,
-                client => client.lock(device.lockId),
-                { throwOnOffline: true },
-              )
-            } catch (e: any) {
-              if (/bridge is offline/i.test(e?.message ?? '')) {
-                await this.setMatterBridgeOffline(true, device, uuid, matterApi)
-              }
-              throw this.commandError('lockDoor', displayName, e)
-            }
-            await this.successLog(`Matter: Locked ${displayName}`)
-            await this.pushCommandedState(uuid, matterApi, matterApi.types.DoorLock.LockState.Locked)
-            await this.setMatterBridgeOffline(false, device, uuid, matterApi)
-          },
-          unlockDoor: async () => {
-            try {
-              await this.augustCredentials()
-              if (!this.connectivity) {
-                throw new Error('Connectivity not initialized')
-              }
-              await this.connectivity.execute(
-                `Matter unlockDoor ${device.lockId}`,
-                client => client.unlock(device.lockId),
-                { throwOnOffline: true },
-              )
-            } catch (e: any) {
-              if (/bridge is offline/i.test(e?.message ?? '')) {
-                await this.setMatterBridgeOffline(true, device, uuid, matterApi)
-              }
-              throw this.commandError('unlockDoor', displayName, e)
-            }
-            await this.successLog(`Matter: Unlocked ${displayName}`)
-            await this.pushCommandedState(uuid, matterApi, matterApi.types.DoorLock.LockState.Unlocked)
-            await this.setMatterBridgeOffline(false, device, uuid, matterApi)
-          },
+          lockDoor: () => this.runMatterCommand('lockDoor', device, uuid, displayName, matterApi),
+          unlockDoor: () => this.runMatterCommand('unlockDoor', device, uuid, displayName, matterApi),
         },
       },
     }
@@ -420,6 +380,52 @@ export class AugustMatterPlatform extends AugustPlatform {
   }
 
   /**
+   * Lock or unlock. This only ends without an error when August says that the lock
+   * got there, as Homebridge then sets the lock to the state that was asked for.
+   */
+  private async runMatterCommand(
+    command: 'lockDoor' | 'unlockDoor',
+    device: device & devicesConfig,
+    uuid: string,
+    displayName: string,
+    matterApi: MatterAPI,
+  ): Promise<void> {
+    const wanted = command === 'lockDoor'
+      ? 'locked'
+      : 'unlocked'
+    let position: LockPosition
+    try {
+      await this.augustCredentials()
+      if (!this.connectivity) {
+        throw new Error('Connectivity not initialized')
+      }
+      const reply = await this.connectivity.execute(
+        `Matter ${command} ${device.lockId}`,
+        client => command === 'lockDoor'
+          ? client.lock(device.lockId)
+          : client.unlock(device.lockId),
+        { throwOnOffline: true },
+      )
+      position = lockPosition(reply as Parameters<typeof lockPosition>[0]) ?? 'unknown'
+    } catch (e: any) {
+      if (/bridge is offline/i.test(e?.message ?? '')) {
+        await this.setMatterBridgeOffline(true, device, uuid, matterApi)
+      }
+      throw this.commandError(command, displayName, e)
+    }
+    if (position === wanted) {
+      await this.successLog(`Matter: ${command === 'lockDoor'
+        ? 'Locked'
+        : 'Unlocked'} ${displayName}`)
+    }
+    await this.pushCommandedState(uuid, matterApi, position)
+    await this.setMatterBridgeOffline(false, device, uuid, matterApi)
+    if (position !== wanted) {
+      throw this.commandError(command, displayName, `August did not say that the lock is ${wanted}, but: ${position}`)
+    }
+  }
+
+  /**
    * The error a failed command handler throws. Homebridge logs it, tells the
    * controller that the command failed and leaves lockState as it was, so it is
    * not logged here as well. Only the message goes along: Homebridge logs the
@@ -430,12 +436,15 @@ export class AugustMatterPlatform extends AugustPlatform {
   }
 
   /**
-   * Push the state a command led to. The lock has already moved by now, so a
+   * Push the state a command led to. August has carried it out by now, so a
    * problem here must not report the command as failed.
    */
-  private async pushCommandedState(uuid: string, matterApi: MatterAPI, lockState: number): Promise<void> {
-    // From before the command: the first newer poll will do, but not one without a time
-    this.matterStates.set(uuid, { at: this.matterStates.get(uuid)?.at || 1, lockState })
+  private async pushCommandedState(uuid: string, matterApi: MatterAPI, position: LockPosition): Promise<void> {
+    this.matterStates.set(uuid, {
+      // From before the command: the first newer poll will do, but not one without a time
+      at: this.matterStates.get(uuid)?.at || 1,
+      lockState: this.mapLockState(position, matterApi),
+    })
     await this.pushMatterState(uuid, matterApi)
   }
 

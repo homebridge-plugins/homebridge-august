@@ -353,6 +353,17 @@ describe('augustMatterPlatform', () => {
   describe('lock and unlock commands', () => {
     const device = { lockId: 'lock-abc', LockName: 'Front Door', hide_device: false } as any
 
+    /** What august-yale gives for the answer to a command: the text, and the same as flags. */
+    const reply = (status: string) => ({
+      status,
+      state: {
+        locked: status === 'locked',
+        unlocked: status === 'unlocked',
+        locking: status === 'locking',
+        unlocking: status === 'unlocking',
+      },
+    })
+
     async function setup() {
       platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
       // Polling and events push states of their own.
@@ -360,8 +371,8 @@ describe('augustMatterPlatform', () => {
       ;(platform as any).subscribeAugustMatter = vi.fn()
       platform.augustCredentials = vi.fn()
       const client = {
-        lock: vi.fn(async () => {}),
-        unlock: vi.fn(async () => {}),
+        lock: vi.fn<() => Promise<unknown>>(async () => reply('locked')),
+        unlock: vi.fn<() => Promise<unknown>>(async () => reply('unlocked')),
       }
       const execute = vi.fn(async (_label: string, fn: (c: any) => Promise<unknown>) => fn(client))
       ;(platform as any).connectivity = {
@@ -385,6 +396,36 @@ describe('augustMatterPlatform', () => {
 
       expect(client[method]).toHaveBeenCalledWith('lock-abc')
       expect(mockMatterApi.updateAccessoryState).toHaveBeenCalledWith('matter-uuid-lock-abc', 'doorLock', { lockState })
+    })
+
+    it.each([
+      ['lockDoor', 'lock', 'unlocked', 2],
+      ['lockDoor', 'lock', 'locking', 0],
+      ['lockDoor', 'lock', 'unknown', 0],
+      [
+        'lockDoor',
+        'lock',
+        'FAILED_BRIDGE_ERROR_LOCK_JAMMED',
+        0,
+      ],
+      ['lockDoor', 'lock', undefined, 0],
+      ['unlockDoor', 'unlock', 'locked', 1],
+      ['unlockDoor', 'unlock', 'unlocking', 0],
+      ['unlockDoor', 'unlock', undefined, 0],
+    ] as const)('%s fails when the answer to %s is %s, and shows only what is known', async (command, method, status, lockState) => {
+      const { client, handlers } = await setup()
+      client[method].mockResolvedValueOnce(status && reply(status))
+
+      await expect(handlers[command]()).rejects.toThrow('August did not say that the lock is')
+
+      expect(mockMatterApi.updateAccessoryState.mock.calls).toEqual([
+        [
+          'matter-uuid-lock-abc',
+          'doorLock',
+          { lockState },
+        ],
+      ])
+      expect(mockLog.success).not.toHaveBeenCalled()
     })
 
     it.each([
