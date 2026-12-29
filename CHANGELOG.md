@@ -17,6 +17,7 @@
 - fix(matter): remove a saved lock that the user excluded, and no other lock
 - fix: keep polling the other locks when august refuses to give the state of one
 - fix: remove the door sensor when august says that doorsense is not set up
+- chore(deps): dependency updates
 
 ## v3.5.6 (2026-12-29)
 
