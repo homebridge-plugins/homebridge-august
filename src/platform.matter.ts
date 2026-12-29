@@ -66,6 +66,9 @@ export class AugustMatterPlatform extends AugustPlatform {
   // kept so by the lock events since. For the others the next poll reads it.
   private readonly matterStateRead: Set<string> = new Set()
 
+  // The locks registered in this run, keyed by accessory UUID
+  private readonly matterLocks: Map<string, device & devicesConfig> = new Map()
+
   /**
    * Called when homebridge restores cached HAP accessories from disk at startup.
    * HAP accessories are staged here and removed only after Matter registration
@@ -250,6 +253,7 @@ export class AugustMatterPlatform extends AugustPlatform {
     // Register (or re-register to update handlers/context) with Homebridge Matter
     await matterApi.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory])
     this.matterAccessories.set(uuid, accessory)
+    this.matterLocks.set(uuid, device)
 
     // After Matter registration succeeds, clean up any staged HAP accessory for this lock.
     // This deferred removal ensures that if Matter registration had failed, the user would
@@ -266,6 +270,38 @@ export class AugustMatterPlatform extends AugustPlatform {
 
     // Start polling for periodic status refresh (fires immediately at 0ms for accurate initial state)
     this.startMatterStatusPolling(device, uuid, matterApi)
+  }
+
+  /**
+   * August can no longer be reached, or it can be again: show it on every lock.
+   * A lock can have moved in between, so its state is read before it is shown.
+   */
+  protected override async connectionChanged(offline: boolean): Promise<void> {
+    const matterApi = this.api.matter
+    if (!matterApi) {
+      return
+    }
+    if (offline) {
+      this.matterStateRead.clear()
+    }
+    for (const [uuid, device] of this.matterLocks) {
+      try {
+        if (!offline) {
+          await this.fetchAndUpdateMatterLockState(device, uuid, matterApi)
+        }
+      } catch (e: any) {
+        await this.debugLog(`Matter: refresh after an outage failed for ${device.LockName}: ${e?.message ?? e}`)
+      }
+      // The connection can have changed again while the state was read
+      const reachable = this.connectivity?.getState() !== 'offline'
+      try {
+        await matterApi.updateAccessoryState(uuid, 'bridgedDeviceBasicInformation', { reachable })
+      } catch (e: any) {
+        await this.debugLog(`Matter: could not show ${device.LockName} as ${reachable
+          ? 'reachable'
+          : 'not reachable'}: ${e?.message ?? e}`)
+      }
+    }
   }
 
   /**
@@ -500,6 +536,7 @@ export class AugustMatterPlatform extends AugustPlatform {
     }
 
     this.matterStateRead.delete(uuid)
+    this.matterLocks.delete(uuid)
 
     // Registered Matter accessory
     const staleAccessory = this.matterAccessories.get(uuid)

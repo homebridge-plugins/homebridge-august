@@ -14,6 +14,7 @@ import August, { NetworkError } from 'august-yale'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AugustPlatform } from '../src/Platform.HAP.js'
+import { AugustMatterPlatform } from '../src/platform.matter.js'
 
 const client = vi.hoisted(() => ({
   details: vi.fn(),
@@ -222,6 +223,55 @@ describe('august cannot be reached while homebridge runs', () => {
       client.details.mockImplementation(async () => details('locked'))
       await vi.advanceTimersByTimeAsync(31_000)
       expect((await shown())[0]).toBe(SECURED)
+    })
+  })
+
+  describe('in matter', () => {
+    const matter = {
+      uuid: {
+        generate: (id: string) => id,
+      },
+      deviceTypes: { DoorLock: {} },
+      types: {
+        DoorLock: {
+          LockState: { NotFullyLocked: 0, Locked: 1, Unlocked: 2 },
+        },
+      },
+      registerPlatformAccessories: vi.fn(async () => {}),
+      updateAccessoryState: vi.fn<(uuid: string, cluster: string, state: object) => Promise<void>>(async () => {}),
+    }
+    const pushed = () => matter.updateAccessoryState.mock.calls
+      .filter(([, cluster]) => cluster !== 'powerSource')
+      .map(([, , state]) => state)
+
+    it('shows the lock as not reachable once it is sure, until august is back', async () => {
+      Object.assign(api, { matter })
+      void new AugustMatterPlatform(log, config, api)
+      await listeners.didFinishLaunching()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(pushed()).toEqual([
+        { lockState: 1 },
+      ])
+      matter.updateAccessoryState.mockClear()
+
+      internetFails()
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(pushed()).toEqual([])
+      await vi.advanceTimersByTimeAsync(6_000)
+      expect(pushed()).toEqual([
+        { reachable: false },
+      ])
+      matter.updateAccessoryState.mockClear()
+
+      // The state comes first: the lock moved in the meantime
+      internetIsBack('unlocked')
+      await vi.advanceTimersByTimeAsync(12_000)
+      expect(pushed()).toEqual([
+        { lockState: 2 },
+        { reachable: true },
+      ])
+      expect(client.lock).not.toHaveBeenCalled()
+      expect(client.unlock).not.toHaveBeenCalled()
     })
   })
 })
