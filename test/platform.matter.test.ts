@@ -73,7 +73,11 @@ describe('augustMatterPlatform', () => {
       updatePlatformAccessories: vi.fn().mockResolvedValue(undefined),
       unregisterPlatformAccessories: vi.fn().mockResolvedValue(undefined),
       updateAccessoryState: vi.fn().mockResolvedValue(undefined),
-      getAccessoryState: vi.fn().mockResolvedValue(undefined),
+      // Only a registered lock has a state
+      getAccessoryState: vi.fn(async (uuid: string) => mockMatterApi.registerPlatformAccessories.mock.calls
+        .some(([, , accessories]: [string, string, MatterAccessory[]]) => accessories.some(x => x.UUID === uuid))
+        ? { lockState: 0 }
+        : undefined),
     }
 
     mockApi = {
@@ -690,6 +694,76 @@ describe('augustMatterPlatform', () => {
 
       const uuid = mockMatterApi.uuid.generate('lock-no-poll')
       expect((platform as any).matterPollingSubscriptions.has(uuid)).toBe(false)
+    })
+  })
+
+  describe('the homekit lock of a lock that moves to matter', () => {
+    const uuid = 'matter-uuid-lock-abc'
+    const homekitLock = (UUID: string) => ({
+      UUID,
+      displayName: 'Front Door',
+      getService: () => undefined,
+    }) as unknown as PlatformAccessory
+
+    /** A restart with this HomeKit lock from before, and one that is no longer in the account. */
+    async function restart() {
+      vi.mocked(mockApi.hap.uuid.generate).mockImplementation(id => `matter-uuid-${id}`)
+      vi.mocked(August.details).mockResolvedValue({
+        lockId: 'lock-abc',
+        LockName: 'Front Door',
+      } as any)
+      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
+      ;(platform as any).startMatterStatusPolling = vi.fn()
+      platform.augustCredentials = vi.fn()
+      await platform.configureAccessory(homekitLock(uuid))
+      await platform.configureAccessory(homekitLock('gone'))
+      const discovery = platform.discoverDevices().catch((e: Error) => e.message)
+      await vi.advanceTimersByTimeAsync(60_000)
+      return discovery
+    }
+
+    const removed = () => vi.mocked(mockApi.unregisterPlatformAccessories).mock.calls.flatMap(([, , accessories]) => accessories.map(x => x.UUID))
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('is removed when the matter lock exists', async () => {
+      await restart()
+      expect(removed()).toEqual([uuid, 'gone'])
+      expect(mockLog.error).not.toHaveBeenCalled()
+    })
+
+    it('is removed when homebridge needs some time for the matter lock', async () => {
+      const started = Date.now()
+      mockMatterApi.getAccessoryState.mockImplementation(async () => Date.now() - started > 3_000
+        ? { lockState: 0 }
+        : undefined)
+      await restart()
+      expect(removed()).toEqual([uuid, 'gone'])
+    })
+
+    it('stays when homebridge dropped the matter lock without an error, also in the sweep after it', async () => {
+      mockMatterApi.getAccessoryState.mockResolvedValue(undefined)
+      await restart()
+      expect(removed()).toEqual(['gone'])
+      expect(mockLog.error).toHaveBeenCalledWith(expect.stringContaining('its HomeKit lock was not removed'))
+    })
+
+    it('stays when homebridge refuses the registration', async () => {
+      mockMatterApi.registerPlatformAccessories.mockRejectedValue(new Error('the Matter server failed to start'))
+      expect(await restart()).toContain('the Matter server failed to start')
+      expect(removed()).toEqual([])
+    })
+
+    it('stays when there is no matter api', async () => {
+      Object.assign(mockApi, { matter: undefined })
+      await restart()
+      expect(removed()).toEqual(['gone'])
     })
   })
 

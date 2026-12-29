@@ -15,6 +15,10 @@ import { AugustPlatform } from './Platform.HAP.js'
 import { toLogText } from './redact.js'
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 
+/** How often, and how many times, to look for a Matter lock after its registration. */
+const EXISTS_CHECK_MS = 500
+const EXISTS_CHECKS = 20
+
 /**
  * AugustMatterPlatform
  * Extends AugustPlatform to register August locks as Matter DoorLock accessories
@@ -47,7 +51,7 @@ export class AugustMatterPlatform extends AugustPlatform {
   // Track restored Matter cached accessories
   public readonly matterAccessories: Map<string, MatterAccessory> = new Map()
 
-  // HAP accessories staged for removal after Matter registration succeeds.
+  // HAP accessories staged for removal once their Matter lock exists.
   // Deferred to avoid leaving users with zero accessories if Matter init fails.
   private readonly pendingHapCleanup: Map<string, PlatformAccessory> = new Map()
 
@@ -71,9 +75,9 @@ export class AugustMatterPlatform extends AugustPlatform {
 
   /**
    * Called when homebridge restores cached HAP accessories from disk at startup.
-   * HAP accessories are staged here and removed only after Matter registration
-   * succeeds for the same lock, so that if Matter init fails the user is not
-   * left with zero accessories.
+   * HAP accessories are staged here and removed only once the Matter lock for
+   * the same lock exists, so that if Matter init fails the user is not left with
+   * zero accessories.
    */
   override async configureAccessory(accessory: PlatformAccessory): Promise<void> {
     this.log.debug(`Staging cached HAP accessory for deferred cleanup: ${accessory.displayName}`)
@@ -94,8 +98,8 @@ export class AugustMatterPlatform extends AugustPlatform {
    * Run device discovery, then sweep any staged HAP accessories that were not
    * handled during discovery.
    *
-   * The normal deferred-cleanup flow removes a staged HAP accessory when Lock()
-   * is called for its UUID and Matter registration succeeds. But if a lock has
+   * The normal deferred-cleanup flow handles a staged HAP accessory when Lock()
+   * is called for its UUID: removed when the Matter lock exists, else kept. But if a lock has
    * been removed from the user's August account entirely, Lock() is never
    * called for its UUID — leaving the staged HAP accessory registered with
    * Homebridge indefinitely and the pendingHapCleanup map growing on every
@@ -140,6 +144,8 @@ export class AugustMatterPlatform extends AugustPlatform {
     const matterApi = this.api.matter
     if (!matterApi) {
       await this.errorLog('Matter API is not available. Cannot register Matter accessory.')
+      // There is no Matter lock to replace it, so the sweep must leave it alone
+      this.pendingHapCleanup.delete(this.api.hap.uuid.generate(device.lockId))
       return
     }
 
@@ -255,21 +261,47 @@ export class AugustMatterPlatform extends AugustPlatform {
     this.matterAccessories.set(uuid, accessory)
     this.matterLocks.set(uuid, device)
 
-    // After Matter registration succeeds, clean up any staged HAP accessory for this lock.
-    // This deferred removal ensures that if Matter registration had failed, the user would
-    // have kept the HAP accessory rather than being left with no accessory at all.
-    const stagedHapAccessory = this.pendingHapCleanup.get(uuid)
-    if (stagedHapAccessory) {
-      this.log.debug(`Removing migrated HAP accessory after successful Matter registration: ${stagedHapAccessory.displayName}`)
-      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [stagedHapAccessory])
-      this.pendingHapCleanup.delete(uuid)
-    }
+    await this.removeReplacedHapAccessory(uuid, displayName, matterApi)
 
     // Subscribe to August real-time events for instant state updates
     await this.subscribeAugustMatter(device, uuid, matterApi)
 
     // Start polling for periodic status refresh (fires immediately at 0ms for accurate initial state)
     this.startMatterStatusPolling(device, uuid, matterApi)
+  }
+
+  /**
+   * Remove the HAP accessory of a lock, but only when its Matter lock is there.
+   * Homebridge does not tell when it refused or dropped a registration, and a
+   * lock that is removed for nothing loses its room and automations.
+   */
+  private async removeReplacedHapAccessory(uuid: string, displayName: string, matterApi: MatterAPI): Promise<void> {
+    const accessory = this.pendingHapCleanup.get(uuid)
+    if (!accessory) {
+      return
+    }
+    // Removed below or kept, but no longer one for the sweep after discovery
+    this.pendingHapCleanup.delete(uuid)
+    if (await this.matterLockExists(uuid, matterApi)) {
+      this.log.debug(`Removing HAP accessory, its Matter lock exists: ${accessory.displayName}`)
+      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory])
+      return
+    }
+    await this.errorLog(`Homebridge did not add ${displayName} to Matter, so its HomeKit lock was not removed. `
+      + 'To use the HomeKit lock again, turn on "Disable Matter" in the plugin settings and restart Homebridge.')
+  }
+
+  /** Before Homebridge 2.5 a registration can still be busy when the call returns, so look more than once. */
+  private async matterLockExists(uuid: string, matterApi: MatterAPI): Promise<boolean> {
+    for (let check = 1; check <= EXISTS_CHECKS; check++) {
+      if (await matterApi.getAccessoryState(uuid, 'doorLock')) {
+        return true
+      }
+      if (check < EXISTS_CHECKS) {
+        await new Promise(resolve => setTimeout(resolve, EXISTS_CHECK_MS))
+      }
+    }
+    return false
   }
 
   /**

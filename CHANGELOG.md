@@ -4,6 +4,7 @@
 
 - chore(deps): update the antfu eslint config to v11
 - fix: keep the homekit locks when matter is only on for external accessories
+- fix(matter): remove a homekit lock only when its matter lock exists
 
 ## v3.5.6 (2026-12-29)
 
