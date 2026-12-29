@@ -107,25 +107,25 @@ export class LockMechanism extends deviceBase {
         Name: accessory.displayName,
         Service: accessory.getService(this.hap.Service.LockMechanism) ?? accessory.addService(this.hap.Service.LockMechanism) as Service,
         LockTargetState: accessory.context.LockMechanismLockTargetState ?? this.hap.Characteristic.LockTargetState.SECURED,
-        LockCurrentState: accessory.context.LockMechanismLockCurrentState ?? this.hap.Characteristic.LockCurrentState.SECURED,
+        LockCurrentState: accessory.context.LockMechanismLockCurrentState ?? this.hap.Characteristic.LockCurrentState.UNKNOWN,
       }
       accessory.context.LockMechanism = this.LockMechanism as object
-      // Seed context keys for updateCharacteristic change detection
-      accessory.context.LockMechanismLockCurrentState ??= this.LockMechanism.LockCurrentState
+      // Seed the context key for updateCharacteristic change detection. The current
+      // state has none until it is known, so the first one is not logged as a change.
       accessory.context.LockMechanismLockTargetState ??= this.LockMechanism.LockTargetState
       // Initialize Lock Mechanism Characteristics
       this.LockMechanism.Service
         .setCharacteristic(this.hap.Characteristic.Name, this.LockMechanism.Name)
         .getCharacteristic(this.hap.Characteristic.LockTargetState)
         .onGet(() => {
-          this.throwIfBridgeOffline()
+          this.throwIfNoResponse()
           return this.LockMechanism!.LockTargetState
         })
         .onSet(this.setLockTargetState.bind(this))
       this.LockMechanism.Service
         .getCharacteristic(this.hap.Characteristic.LockCurrentState)
         .onGet(() => {
-          this.throwIfBridgeOffline()
+          this.throwIfNoResponse()
           return this.LockMechanism!.LockCurrentState
         })
     }
@@ -154,7 +154,7 @@ export class LockMechanism extends deviceBase {
         .setCharacteristic(this.hap.Characteristic.Name, this.ContactSensor.Name)
         .getCharacteristic(this.hap.Characteristic.ContactSensorState)
         .onGet(() => {
-          this.throwIfBridgeOffline()
+          this.throwIfNoResponse()
           return this.ContactSensor!.ContactSensorState
         })
     }
@@ -557,15 +557,44 @@ export class LockMechanism extends deviceBase {
   }
 
   /**
-   * Records whether the lock's bridge is offline. Going offline shows the
-   * lock and door as No Response in HomeKit; coming back pushes the current
-   * state again, since HomeKit still holds the error.
+   * Records whether the lock's bridge is offline.
    */
   async setBridgeOffline(offline: boolean, reason: string): Promise<void> {
     if (offline === this.bridgeOffline) {
       return
     }
     this.bridgeOffline = offline
+    this.showStates()
+    if (offline) {
+      await this.warnLog(`Bridge offline (${reason}): showing the lock as No Response until it reconnects`)
+    } else {
+      await this.infoLog(`Bridge back online (${reason})`)
+    }
+  }
+
+  /**
+   * Called when August can no longer be reached, and when it can be again. The
+   * lock can have moved in between, so its state is read before it is shown.
+   */
+  async connectionChanged(offline: boolean): Promise<void> {
+    if (offline) {
+      this.stateRead = false
+    } else if (!this.lockUpdateInProgress) {
+      try {
+        await this.refreshStatus()
+      } catch (e: any) {
+        await this.debugWarnLog(`Refresh after an outage failed: ${e?.message ?? e}`)
+      }
+    }
+    this.showStates()
+  }
+
+  /**
+   * Shows the lock and door in HomeKit: as No Response, or with their current
+   * state. The state is pushed even when it did not change, since HomeKit can
+   * still hold the error.
+   */
+  private showStates(): void {
     const states: Array<[Service | undefined, any, CharacteristicValue | undefined]> = this.device.lock?.hide_lock
       ? []
       : [
@@ -577,22 +606,22 @@ export class LockMechanism extends deviceBase {
     }
     for (const [service, characteristic, value] of states) {
       if (service && value !== undefined) {
-        if (offline) {
+        if (this.noResponse) {
           service.updateCharacteristic(characteristic, new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE))
         } else {
           service.updateCharacteristic(characteristic, value)
         }
       }
     }
-    if (offline) {
-      await this.warnLog(`Bridge offline (${reason}): showing the lock as No Response until it reconnects`)
-    } else {
-      await this.infoLog(`Bridge back online (${reason})`)
-    }
   }
 
-  private throwIfBridgeOffline(): void {
-    if (this.bridgeOffline) {
+  /** Whether the state of the lock cannot be known right now. */
+  private get noResponse(): boolean {
+    return this.bridgeOffline || this.platform.connectivity?.getState() === 'offline'
+  }
+
+  private throwIfNoResponse(): void {
+    if (this.noResponse) {
       throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
     }
   }
@@ -646,7 +675,7 @@ export class LockMechanism extends deviceBase {
   async updateHomeKitCharacteristics(): Promise<void> {
     await this.debugLog('updateHomeKitCharacteristics')
     // Lock Mechanism
-    if (!this.bridgeOffline && !this.device.lock?.hide_lock && this.LockMechanism?.Service) {
+    if (!this.noResponse && !this.device.lock?.hide_lock && this.LockMechanism?.Service) {
       // LockTargetState
       await this.updateCharacteristic(this.LockMechanism.Service, 'LockMechanism', this.hap.Characteristic.LockTargetState, this.LockMechanism.LockTargetState, 'LockTargetState')
       // LockCurrentState
@@ -658,7 +687,7 @@ export class LockMechanism extends deviceBase {
     // StatusLowBattery
     await this.updateCharacteristic(this.Battery.Service, 'Battery', this.hap.Characteristic.StatusLowBattery, this.Battery.StatusLowBattery, 'StatusLowBattery')
     // Contact Sensor
-    if (!this.bridgeOffline && !this.device.lock?.hide_contactsensor && this.ContactSensor?.Service) {
+    if (!this.noResponse && !this.device.lock?.hide_contactsensor && this.ContactSensor?.Service) {
       // ContactSensorState
       await this.updateCharacteristic(this.ContactSensor.Service, 'ContactSensor', this.hap.Characteristic.ContactSensorState, this.ContactSensor.ContactSensorState, 'ContactSensorState', 1, 'Opened', 'Closed')
     }
@@ -698,7 +727,7 @@ export class LockMechanism extends deviceBase {
       if (answer === 'failed') {
         throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       }
-      this.throwIfBridgeOffline()
+      this.throwIfNoResponse()
     }
   }
 

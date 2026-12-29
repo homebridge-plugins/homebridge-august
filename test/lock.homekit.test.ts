@@ -74,6 +74,7 @@ function setUpLock(context: Record<string, any> = {}, details?: () => Promise<un
     augustConfig: client,
     augustCredentials: vi.fn(async () => {}),
     connectivity: {
+      getState: () => 'healthy',
       execute: vi.fn(async (_label: string, fn: (c: typeof client) => Promise<unknown>) => fn(client)),
     },
   }

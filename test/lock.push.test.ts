@@ -66,6 +66,7 @@ function makeLock(target: number, current: number, reply: unknown, error?: Error
     },
     platform: {
       connectivity: {
+        getState: () => 'healthy',
         execute: vi.fn(async (_label: string, fn: (c: typeof client) => Promise<unknown>) => fn(client)),
       },
     },
@@ -149,6 +150,7 @@ describe('setLockTargetState() waits for the lock', () => {
     const lock = Object.create(LockMechanism.prototype) as any
     Object.assign(lock, {
       hap,
+      platform: {},
       bridgeOffline: false,
       accessory: { context: {} },
       LockMechanism: { LockTargetState: 1, LockCurrentState: 1 },
@@ -279,6 +281,7 @@ describe('an offline bridge', () => {
     const lock = Object.create(LockMechanism.prototype) as any
     Object.assign(lock, {
       hap,
+      platform: {},
       bridgeOffline: false,
       accessory: { context: {} },
       LockMechanism: { LockTargetState: 1, LockCurrentState: 1 },

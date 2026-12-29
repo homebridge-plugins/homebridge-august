@@ -335,9 +335,24 @@ export class AugustPlatform implements DynamicPlatformPlugin {
           () => this.normalizeCredentialsForApi(this.config.credentials!),
           (client) => { this.augustConfig = client },
         )
+        this.connectivity.onStateChange((next, prev) => {
+          if (next === 'offline' || prev === 'offline') {
+            void this.connectionChanged(next === 'offline')
+          }
+        })
       }
       await this.connectivity.init()
       await this.debugLog(`August Credentials: ${toLogText(this.augustConfig)}`)
+    }
+  }
+
+  /**
+   * August can no longer be reached, or it can be again. One failed request is
+   * not enough for this, see ConnectivityManager. The Matter platform overrides it.
+   */
+  protected async connectionChanged(offline: boolean): Promise<void> {
+    for (const lock of this.lockMechanisms.values()) {
+      await lock.connectionChanged(offline)
     }
   }
 
