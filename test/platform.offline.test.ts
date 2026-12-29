@@ -276,5 +276,54 @@ describe('august cannot be reached while homebridge runs', () => {
       expect(client.lock).not.toHaveBeenCalled()
       expect(client.unlock).not.toHaveBeenCalled()
     })
+
+    describe('a saved lock, when august cannot be reached at the start', () => {
+      const pushedFor = (id: string) => matter.updateAccessoryState.mock.calls
+        .filter(([uuid, cluster]) => uuid === id && cluster !== 'powerSource')
+        .map(([, , state]) => state)
+
+      async function start() {
+        Object.assign(api, { matter })
+        const platform = new AugustMatterPlatform(log, config, api)
+        platform.configureMatterAccessory({ UUID: 'lock-1', displayName: 'Front Door' } as any)
+        matter.updateAccessoryState.mockClear()
+        await listeners.didFinishLaunching()
+        await vi.advanceTimersByTimeAsync(0)
+      }
+
+      it('is not known and not reachable, until august is back', async () => {
+        vi.mocked(August.details).mockRejectedValueOnce(new NetworkError('getaddrinfo ENOTFOUND'))
+        await start()
+        expect(pushedFor('lock-1')).toEqual([
+          { lockState: 0 },
+          { reachable: false },
+        ])
+        matter.updateAccessoryState.mockClear()
+
+        await vi.advanceTimersByTimeAsync(6_000)
+        const states = pushedFor('lock-1')
+        expect(states).toContainEqual({ lockState: 1 })
+        expect(states.filter(x => 'reachable' in x)).toEqual([
+          { reachable: true },
+        ])
+      })
+
+      it('is also not known when the settings have no account', async () => {
+        const { credentials } = config
+        config.credentials = undefined
+        await start()
+        config.credentials = credentials
+        expect(pushedFor('lock-1')).toEqual([
+          { lockState: 0 },
+          { reachable: false },
+        ])
+      })
+
+      it('is not shown as not reachable when august answers', async () => {
+        await start()
+        expect(pushedFor('lock-1')).toContainEqual({ lockState: 1 })
+        expect(pushedFor('lock-1')).not.toContainEqual({ reachable: false })
+      })
+    })
   })
 })

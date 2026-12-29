@@ -79,6 +79,9 @@ export class AugustMatterPlatform extends AugustPlatform {
   // Locks (accessory UUIDs) with a bridge that is offline
   private readonly matterBridgesOffline: Set<string> = new Set()
 
+  // Saved locks (accessory UUIDs) that could not be set up so far in this run
+  private readonly matterNotSetUp: Set<string> = new Set()
+
   // The locks registered in this run, keyed by accessory UUID
   private readonly matterLocks: Map<string, device & devicesConfig> = new Map()
 
@@ -101,6 +104,28 @@ export class AugustMatterPlatform extends AugustPlatform {
   configureMatterAccessory(accessory: MatterAccessory): void {
     this.log.debug(`Loading cached Matter accessory: ${accessory.displayName}`)
     this.matterAccessories.set(accessory.UUID, accessory)
+  }
+
+  /**
+   * Homebridge puts a saved lock back with the state it had in the last run, which
+   * can be Locked. A lock that was not set up, for example because August could not
+   * be reached, is shown as not known and not reachable, until Lock() is called for it.
+   */
+  protected override async setupEnded(): Promise<void> {
+    await super.setupEnded()
+    const matterApi = this.api.matter
+    if (!matterApi || this.isShutDown) {
+      return
+    }
+    for (const [uuid, { displayName }] of this.matterAccessories) {
+      if (this.matterLocks.has(uuid)) {
+        continue
+      }
+      this.matterNotSetUp.add(uuid)
+      this.forgetMatterState(uuid, matterApi)
+      await this.pushMatterState(uuid, matterApi)
+      await this.pushMatterReachable(displayName, uuid, matterApi)
+    }
   }
 
   /**
@@ -249,6 +274,10 @@ export class AugustMatterPlatform extends AugustPlatform {
       // The first poll does the same, and the other locks still have to be set up
       await this.debugLog(`Matter: could not push the first state of ${displayName}: ${e?.message ?? e}`)
     }
+    // It was shown as not reachable, and Homebridge leaves that as it is
+    if (this.matterNotSetUp.delete(uuid)) {
+      await this.pushMatterReachable(displayName, uuid, matterApi)
+    }
 
     // Subscribe to August real-time events for instant state updates
     await this.subscribeAugustMatter(device, uuid, matterApi)
@@ -317,18 +346,20 @@ export class AugustMatterPlatform extends AugustPlatform {
         // Also when the read failed: then it is not known, and no longer Locked
         await this.pushMatterState(uuid, matterApi)
       }
-      await this.pushMatterReachable(device, uuid, matterApi)
+      await this.pushMatterReachable(device.LockName, uuid, matterApi)
     }
   }
 
   /** Shows whether the state of a lock can be known right now. */
-  private async pushMatterReachable(device: device & devicesConfig, uuid: string, matterApi: MatterAPI): Promise<void> {
+  private async pushMatterReachable(lockName: string, uuid: string, matterApi: MatterAPI): Promise<void> {
     // Read here, as the connection can have changed again in the meantime
-    const reachable = this.connectivity?.getState() !== 'offline' && !this.matterBridgesOffline.has(uuid)
+    const reachable = this.connectivity?.getState() !== 'offline'
+      && !this.matterBridgesOffline.has(uuid)
+      && !this.matterNotSetUp.has(uuid)
     try {
       await matterApi.updateAccessoryState(uuid, 'bridgedDeviceBasicInformation', { reachable })
     } catch (e: any) {
-      await this.debugLog(`Matter: could not show ${device.LockName} as ${reachable
+      await this.debugLog(`Matter: could not show ${lockName} as ${reachable
         ? 'reachable'
         : 'not reachable'}: ${e?.message ?? e}`)
     }
@@ -356,7 +387,7 @@ export class AugustMatterPlatform extends AugustPlatform {
       this.matterBridgesOffline.delete(uuid)
       await this.infoLog(`Matter: the bridge of ${device.LockName} is back online`)
     }
-    await this.pushMatterReachable(device, uuid, matterApi)
+    await this.pushMatterReachable(device.LockName, uuid, matterApi)
   }
 
   /** From here on the lock can move without the plugin hearing of it. */
@@ -684,6 +715,7 @@ export class AugustMatterPlatform extends AugustPlatform {
 
     this.matterStates.delete(uuid)
     this.matterBridgesOffline.delete(uuid)
+    this.matterNotSetUp.delete(uuid)
     this.matterLocks.delete(uuid)
 
     // Registered Matter accessory

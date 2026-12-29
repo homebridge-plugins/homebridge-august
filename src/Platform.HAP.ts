@@ -72,7 +72,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
   private lastDiscoveryError?: string
   // Set once the first try to set up the locks is over, whether it worked or not
   private setupTried = false
-  private isShutDown = false
+  protected isShutDown = false
 
   // Cached normalized credentials for performance
   private normalizedCredentialsCache?: credentials
@@ -128,7 +128,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
         await this.debugLog('Config OK')
       } catch (e: any) {
         await this.errorLog(`${e.message ?? e}. Add your August account in the plugin settings and restart Homebridge.`)
-        this.setupTried = true
+        await this.setupEnded()
         return
       }
 
@@ -145,7 +145,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
         await this.debugWarnLog(`Config Credentials: ${JSON.stringify(redactConfig(this.config.credentials))}`)
         await this.startDevices('Validated')
       }
-      this.setupTried = true
+      await this.setupEnded()
     })
   }
 
@@ -160,6 +160,14 @@ export class AugustPlatform implements DynamicPlatformPlugin {
 
     // add the restored accessory to the accessories cache so we can track if it has already been registered
     this.accessories.push(accessory)
+  }
+
+  /**
+   * The first try to set up the locks is over, whether it worked or not. A saved
+   * lock that was not set up is from here on one that the plugin knows nothing about.
+   */
+  protected async setupEnded(): Promise<void> {
+    this.setupTried = true
   }
 
   /**
