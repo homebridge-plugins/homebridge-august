@@ -62,7 +62,7 @@
     "rxjs": "^7.8.2"
   },
   "devDependencies": {
-    "@antfu/eslint-config": "^10.0.0",
+    "@antfu/eslint-config": "^11.0.0",
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
     "ajv": "^8.21.0",

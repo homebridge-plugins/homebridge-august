@@ -327,8 +327,7 @@ export class ConnectivityManager {
       await Promise.race([
         client.locks(),
         new Promise((_resolve, reject) =>
-          setTimeout(() => reject(new TimeoutError('probe timed out')), PROBE_TIMEOUT_MS),
-        ),
+          setTimeout(() => reject(new TimeoutError('probe timed out')), PROBE_TIMEOUT_MS)),
       ])
       this.log.info(`Connectivity: probe attempt #${this.probeAttempts} succeeded`)
       this.transitionTo('healthy')

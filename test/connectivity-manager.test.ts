@@ -408,8 +408,7 @@ describe('connectivityManager', () => {
 
       // Make the client's .locks() always fail.
       client.locks = vi.fn().mockImplementation(() => new Promise((_, reject) =>
-        setTimeout(() => reject(new TimeoutError('still down')), 100),
-      ))
+        setTimeout(() => reject(new TimeoutError('still down')), 100)))
 
       // Trigger degraded.
       await m.execute('test', async () => Promise.reject(new TimeoutError('boom')))
@@ -548,8 +547,7 @@ describe('connectivityManager', () => {
       // reuse this client across attempts, so a single mockImplementation
       // covers every probe in the offline period.
       client.locks = vi.fn().mockImplementation(() => new Promise((_resolve, reject) =>
-        setTimeout(() => reject(new TimeoutError('still down')), 100),
-      ))
+        setTimeout(() => reject(new TimeoutError('still down')), 100)))
 
       // Trigger degraded.
       await m.execute('test', async () => Promise.reject(new TimeoutError('boom')))
