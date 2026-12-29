@@ -13,7 +13,7 @@ import August from 'august-yale'
 import { BACKOFF_SCHEDULE_MS, ConnectivityManager } from './connectivity-manager.js'
 import { LockMechanism } from './devices/lock.js'
 import { redactConfig, toLogText } from './redact.js'
-import { MAX_TIMER_MS, PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
+import { MAX_REFUSED_WAIT_MS, MAX_TIMER_MS, PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 
 /**
  * HomebridgePlatform
@@ -39,6 +39,9 @@ export class AugustPlatform implements DynamicPlatformPlugin {
 
   // When each lock was last polled, so a per-lock refresh rate can be honoured
   private readonly lastPolledAt = new Map<string, number>()
+
+  // Locks that August refused to give the state of: how often in a row, and when to ask again
+  private readonly refusedPolls = new Map<string, { count: number, waitUntil: number }>()
 
   // August API
   //
@@ -518,19 +521,39 @@ export class AugustPlatform implements DynamicPlatformPlugin {
           if (now - (this.lastPolledAt.get(lockId) ?? 0) < lockRefreshRate * 1000) {
             continue
           }
+          if (now < (this.refusedPolls.get(lockId)?.waitUntil ?? 0)) {
+            continue
+          }
           this.lastPolledAt.set(lockId, now)
 
-          const details = await this.connectivity.execute(
-            `poll ${lockId}`,
-            client => client.details(lockId),
-          )
+          // An error of one lock must not keep the locks after it from being polled
+          const lockName = (lock as any).accessory?.displayName ?? lockId
+          let details: unknown
+          try {
+            details = await this.connectivity.execute(
+              `poll ${lockId}`,
+              client => client.details(lockId),
+            )
+            this.refusedPolls.delete(lockId)
+          } catch (e: any) {
+            const count = (this.refusedPolls.get(lockId)?.count ?? 0) + 1
+            const refreshMs = lockRefreshRate * 1000
+            const wait = Math.min(refreshMs * 2 ** count, Math.max(refreshMs, MAX_REFUSED_WAIT_MS))
+            this.refusedPolls.set(lockId, { count, waitUntil: Date.now() + wait })
+            await this.warnLog(`Polling failed for ${lockName}: ${e?.message ?? e}. Trying again in ${wait / 1000} seconds.`)
+            continue
+          }
           if (details === undefined) {
             // execute() returned undefined because the call failed (or
             // the manager went offline between iterations). The state
             // machine has the situation; don't keep iterating.
             break
           }
-          await lock.applyRefresh(details as any)
+          try {
+            await lock.applyRefresh(details as any)
+          } catch (e: any) {
+            await this.errorLog(`Could not use the answer of August for ${lockName}: ${e?.message ?? e}`)
+          }
         }
       } catch (e: any) {
         // Belt-and-suspenders. execute() should never throw for
@@ -825,6 +848,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
     if (lockMechanism) {
       lockMechanism.tearDownPubNubSubscription()
       this.lockMechanisms.delete(lockId)
+      this.refusedPolls.delete(lockId)
     }
   }
 

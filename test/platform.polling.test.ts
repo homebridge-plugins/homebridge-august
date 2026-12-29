@@ -280,6 +280,89 @@ describe('augustPlatform.startPolling', () => {
     })
   })
 
+  describe('a lock that august refuses', () => {
+    let refused: string[]
+    let started: number
+    let asked: Record<string, number[]>
+
+    beforeEach(() => {
+      refused = []
+      asked = { 'lock-0': [], 'lock-1': [], 'lock-2': [] }
+      started = Date.now()
+      const client = {
+        details: async (id: string) => {
+          asked[id].push((Date.now() - started) / 1000)
+          if (refused.includes(id)) {
+            throw new Error('GET failed with: 403')
+          }
+          return { id }
+        },
+      }
+      ;(platform as any).platformRefreshRate = 30
+      // Like the real one: a refusal is thrown, as it is not about the connection
+      ;(platform as any).connectivity = {
+        getState: () => 'healthy',
+        execute: async (_label: string, fn: (c: any) => Promise<any>) => fn(client),
+      }
+    })
+
+    it('does not stop the locks after it, and is asked again with growing waits', async () => {
+      const locks = registerLocks(platform, 3)
+      refused = ['lock-0']
+      platform.startPolling()
+      await vi.advanceTimersByTimeAsync(2_800_000)
+
+      expect(asked['lock-0']).toEqual([
+        30,
+        90,
+        210,
+        450,
+        930,
+        1_530,
+        2_130,
+        2_730,
+      ])
+      expect(asked['lock-1']).toHaveLength(93)
+      expect(asked['lock-2']).toHaveLength(93)
+      expect(locks[0].applyRefresh).not.toHaveBeenCalled()
+      expect(locks[2].applyRefresh).toHaveBeenCalledTimes(93)
+      expect(vi.mocked(mockLog.warn).mock.calls.flat().join())
+        .toContain('Polling failed for Lock 0: GET failed with: 403. Trying again in 60 seconds.')
+    })
+
+    it('goes back to the normal rate once august answers', async () => {
+      registerLocks(platform, 1)
+      refused = ['lock-0']
+      platform.startPolling()
+      await vi.advanceTimersByTimeAsync(100_000)
+      refused = []
+      await vi.advanceTimersByTimeAsync(200_000)
+      expect(asked['lock-0']).toEqual([30, 90, 210, 240, 270, 300])
+
+      // And the next refusal starts with the short wait again
+      refused = ['lock-0']
+      await vi.advanceTimersByTimeAsync(100_000)
+      expect(asked['lock-0'].slice(6)).toEqual([330, 390])
+    })
+
+    it('does not get a longer refresh rate made shorter', async () => {
+      const [lock] = registerLocks(platform, 1)
+      lock.deviceRefreshRate = 3_600
+      refused = ['lock-0']
+      platform.startPolling()
+      await vi.advanceTimersByTimeAsync(8_000_000)
+      expect(asked['lock-0']).toEqual([30, 3_630, 7_230])
+    })
+
+    it('does not stop the others either when its answer cannot be used', async () => {
+      const locks = registerLocks(platform, 2)
+      locks[0].applyRefresh.mockRejectedValue(new Error('no battery'))
+      platform.startPolling()
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(locks[1].applyRefresh).toHaveBeenCalledTimes(1)
+    })
+  })
+
   describe('lifecycle', () => {
     it('startPolling is idempotent — calling twice does not stack timers', async () => {
       const client = {

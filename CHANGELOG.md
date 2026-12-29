@@ -15,6 +15,7 @@
 - fix: say when august keeps refusing the login, and then ask it only every five minutes
 - fix(matter): show a saved lock as not reachable while august cannot be reached at the start
 - fix(matter): remove a saved lock that the user excluded, and no other lock
+- fix: keep polling the other locks when august refuses to give the state of one
 
 ## v3.5.6 (2026-12-29)
 

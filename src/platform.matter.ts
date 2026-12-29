@@ -15,14 +15,11 @@ import { exhaustMap } from 'rxjs/operators'
 import { doorPosition, eventTime, isNews, lockPosition, statusTime } from './lock-state.js'
 import { AugustPlatform } from './Platform.HAP.js'
 import { toLogText } from './redact.js'
-import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
+import { MAX_REFUSED_WAIT_MS, PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 
 /** How often, and how many times, to look for a Matter lock after its registration. */
 const EXISTS_CHECK_MS = 500
 const EXISTS_CHECKS = 20
-
-/** The longest wait after August refused polls. Each refusal in a row doubles the wait, up to this. */
-const MAX_REFUSED_WAIT_MS = 600_000
 
 /** A lock ID the way the excluded ones are compared: a user can type it in another form. */
 function normalizeLockId(lockId: unknown): string {
