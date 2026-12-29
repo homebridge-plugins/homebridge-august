@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { redactConfig } from '../src/redact.js'
+import { redactConfig, toLogText } from '../src/redact.js'
 
 describe('redactConfig', () => {
   it('masks a password but shows that one is set', () => {
@@ -87,5 +87,46 @@ describe('redactConfig', () => {
     expect(redactConfig([1, 'two', null])).toEqual([1, 'two', null])
     expect(redactConfig(null)).toBeNull()
     expect(redactConfig('plain')).toBe('plain')
+  })
+})
+
+describe('toLogText', () => {
+  it('masks the secrets of a lock, and keeps what helps with support', () => {
+    const text = toLogText({
+      LockName: 'Front Door',
+      battery: 0.8,
+      Updated: new Date('2026-12-29T09:00:00.000Z'),
+      remoteOperateSecret: 'private-1',
+      HomeKitSetupPayload: 'private-2',
+      OfflineKeys: {
+        loaded: [
+          { key: 'private-3', slot: 1 },
+        ],
+      },
+      pubsubChannel: 'private-4',
+      users: {
+        'user-id': {
+          FirstName: 'private-5',
+          identifiers: ['phone:private-6'],
+        },
+      },
+    })
+
+    expect(text).not.toContain('private-')
+    expect(text).toContain('"LockName":"Front Door","battery":0.8,"Updated":"2026-12-29T09:00:00.000Z"')
+  })
+
+  it('masks the person in an event', () => {
+    expect(toLogText({
+      state: { locked: true },
+      info: {
+        callingUser: { PhoneNo: 'private-7' },
+      },
+    }))
+      .toBe('{"state":{"locked":true},"info":{"callingUser":"<redacted>"}}')
+  })
+
+  it('does not fail without a value', () => {
+    expect(toLogText(undefined)).toBe('undefined')
   })
 })

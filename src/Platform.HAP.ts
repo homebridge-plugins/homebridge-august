@@ -12,7 +12,7 @@ import August from 'august-yale'
 
 import { BACKOFF_SCHEDULE_MS, ConnectivityManager } from './connectivity-manager.js'
 import { LockMechanism } from './devices/lock.js'
-import { redactConfig } from './redact.js'
+import { redactConfig, toLogText } from './redact.js'
 import { MAX_TIMER_MS, PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 
 /**
@@ -337,7 +337,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
         )
       }
       await this.connectivity.init()
-      await this.debugLog(`August Credentials: ${JSON.stringify(this.augustConfig)}`)
+      await this.debugLog(`August Credentials: ${toLogText(this.augustConfig)}`)
     }
   }
 
@@ -609,7 +609,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
           if (device.configDeviceName) {
             device.deviceName = device.configDeviceName
           }
-          await this.debugLog(`August Devices: ${JSON.stringify(device)}`)
+          await this.debugLog(`August Devices: ${toLogText(device)}`)
           await this.Lock(device)
         }
       } else if (this.config.options.devices) {
@@ -625,12 +625,12 @@ export class AugustPlatform implements DynamicPlatformPlugin {
             ...itm,
           }))
         const devices = mergeBylockId(deviceLists, deviceConfigs)
-        await this.debugLog(`August Lock(s): ${JSON.stringify(devices)}`)
+        await this.debugLog(`August Lock(s): ${toLogText(devices)}`)
         for (const device of devices) {
           if (device.configDeviceName) {
             device.deviceName = device.configDeviceName
           }
-          await this.debugLog(`device: ${JSON.stringify(device)}`)
+          await this.debugLog(`device: ${toLogText(device)}`)
           await this.Lock(device)
         }
       } else {

@@ -152,6 +152,31 @@ describe('august cannot be reached at startup', () => {
     expect(LockMechanism).toHaveBeenCalledTimes(2)
   })
 
+  it.each([
+    undefined,
+    [
+      { lockId: 'lock-1' },
+    ],
+  ])('never writes the secrets of a lock to the debug log (%#)', async (devices) => {
+    vi.mocked(August.details).mockResolvedValue(locks.map(x => ({ ...x, remoteOperateSecret: 'private-1' })) as any)
+    platform.config.options = { logging: 'debug', devices } as any
+    platform.platformLogging = 'debug'
+
+    await listeners.didFinishLaunching()
+
+    const said = [
+      log.info,
+      log.warn,
+      log.error,
+      log.debug,
+      log.success,
+    ]
+      .flatMap(x => vi.mocked(x).mock.calls)
+      .join('\n')
+    expect(said).toContain('Front Door')
+    expect(said).not.toContain('private-1')
+  })
+
   it('stops when homebridge shuts down', async () => {
     vi.mocked(August.details).mockRejectedValue(networkError())
     await listeners.didFinishLaunching()

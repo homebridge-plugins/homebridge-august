@@ -12,6 +12,7 @@ import { timer } from 'rxjs'
 import { exhaustMap } from 'rxjs/operators'
 
 import { AugustPlatform } from './Platform.HAP.js'
+import { toLogText } from './redact.js'
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 
 /**
@@ -309,7 +310,7 @@ export class AugustMatterPlatform extends AugustPlatform {
         }
         const normalizedCredentials = await this.getNormalizedCredentials()
         const unsubscribe = await August.subscribe(normalizedCredentials, device.lockId, async (augustEvent: lockEvent) => {
-          await this.debugLog(`Matter AugustEvent: ${JSON.stringify(augustEvent)}`)
+          await this.debugLog(`Matter AugustEvent: ${toLogText(augustEvent)}`)
           if (augustEvent.state) {
             const lockState = this.mapLockState(augustEvent.state, matterApi)
             try {

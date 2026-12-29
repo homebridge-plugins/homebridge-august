@@ -240,6 +240,20 @@ describe('an offline bridge', () => {
     expect(lock.LockMechanism.Service.updateCharacteristic).toHaveBeenCalledWith(Characteristic.LockCurrentState, 1)
   })
 
+  it('never writes the secrets of a lock to the log', async () => {
+    const { lock } = makeLock(1, 1, undefined)
+    lock.parseStatus = vi.fn()
+    lock.updateHomeKitCharacteristics = vi.fn()
+    lock.debugSuccessLog = vi.fn()
+    await lock.applyRefresh({
+      LockName: 'Front Door',
+      LockStatus: { status: 'locked' },
+      remoteOperateSecret: 'private-1',
+    })
+    expect(lock.debugSuccessLog).toHaveBeenCalledWith(expect.stringContaining('Front Door'))
+    expect(lock.debugSuccessLog).not.toHaveBeenCalledWith(expect.stringContaining('private-1'))
+  })
+
   it('ignores locks without a bridge', async () => {
     const { lock } = makeLock(1, 1, undefined)
     lock.parseStatus = vi.fn()

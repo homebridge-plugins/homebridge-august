@@ -1,3 +1,9 @@
+## v3.5.5 (Pending Release)
+
+### Changed
+
+- fix: hide the secrets and users of a lock in the debug log
+
 ## v3.5.4 (2026-12-29)
 
 ### Changed

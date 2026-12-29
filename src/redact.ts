@@ -10,8 +10,12 @@
  * filled that field in" is one of the most common answers in support.
  */
 
-/** Config keys whose values must never be printed. */
-const SENSITIVE_KEY_PATTERN = /password|secret|token|credential|api[-_]?key|blid|auth|cookie|session|private/i
+/**
+ * Keys whose values must never be printed: those of the config, and those of a
+ * lock. August also sends the offline keys of the lock, its HomeKit code, the
+ * channel of its live events, and the names and phone numbers of its users.
+ */
+const SENSITIVE_KEY_PATTERN = /password|secret|token|credential|api[-_]?key|blid|auth|cookie|session|private|offlineKeys|setupPayload|pubsubChannel|^users$|callingUser|identifiers|phone/i
 
 /**
  * Matches an email-shaped VALUE rather than a key name. Account identifiers are
@@ -71,4 +75,18 @@ export function redactConfig(value: unknown): unknown {
   }
 
   return output
+}
+
+/**
+ * What August sends, or a client of it, as text for the log.
+ *
+ * @param value - Anything that can be turned into JSON.
+ * @returns The JSON, without anything sensitive.
+ */
+export function toLogText(value: unknown): string {
+  const json = JSON.stringify(value)
+  // Read back first, so that dates and classes look the same as without the masking
+  return json === undefined
+    ? 'undefined'
+    : JSON.stringify(redactConfig(JSON.parse(json)))
 }

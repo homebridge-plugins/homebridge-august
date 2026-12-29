@@ -11,6 +11,7 @@ import August from 'august-yale'
 import { Subject } from 'rxjs'
 import { debounceTime, tap } from 'rxjs/operators'
 
+import { toLogText } from '../redact.js'
 import { deviceBase } from './device.js'
 
 /** How long setLockTargetState() waits for August before answering HomeKit. */
@@ -242,7 +243,7 @@ export class LockMechanism extends deviceBase {
         this.platform.augustConfig?.addSimpleProps(this.lockStatus)
         if (this.LockMechanism && (this.lockStatus.state.unlocking || this.lockStatus.state.locking)) {
           await this.warnLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}, locking/unlocking parseStatus`
-            + ` lockStatus: ${JSON.stringify(this.lockStatus)}`)
+            + ` lockStatus: ${toLogText(this.lockStatus)}`)
         }
         if (!this.device.lock?.hide_lock && this.LockMechanism?.Service && (this.lockStatus.state.locked !== this.lockStatus.state.unlocked)) {
           this.LockMechanism.LockCurrentState = this.lockStatus.state.locked
@@ -258,7 +259,7 @@ export class LockMechanism extends deviceBase {
 
           if (this.LockMechanism.LockCurrentState === this.hap.Characteristic.LockCurrentState.UNKNOWN) {
             await this.warnLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}, (UNKNOWN) parseStatus`
-              + ` lockStatus: ${JSON.stringify(this.lockStatus)}`)
+              + ` lockStatus: ${toLogText(this.lockStatus)}`)
           }
           await this.debugLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}`)
           await this.debugLog(`LockTargetState: ${this.LockMechanism.LockTargetState}`)
@@ -278,7 +279,7 @@ export class LockMechanism extends deviceBase {
           await this.debugLog(`ContactSensorState: ${this.ContactSensor.ContactSensorState}`)
         }
       } else {
-        await this.debugWarnLog(`lockStatus state: ${JSON.stringify(this.lockStatus)}`)
+        await this.debugWarnLog(`lockStatus state: ${toLogText(this.lockStatus)}`)
       }
     }
     if (this.lockDetails) {
@@ -312,7 +313,7 @@ export class LockMechanism extends deviceBase {
     const retryCount = 1
     if (this.lockEvent) {
       if (this.lockEvent.state) {
-        this.debugLog(`lockEvent: ${JSON.stringify(this.lockEvent)}`)
+        this.debugLog(`lockEvent: ${toLogText(this.lockEvent)}`)
         // Only the bridge can have sent a lock event, so it is back online
         await this.setBridgeOffline(false, 'lock event received')
         // Lock Mechanism
@@ -338,7 +339,7 @@ export class LockMechanism extends deviceBase {
 
           if (this.LockMechanism.LockCurrentState === this.hap.Characteristic.LockCurrentState.UNKNOWN) {
             await this.warnLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}, (UNKNOWN) parseEventStatus`
-              + ` lockEvent: ${JSON.stringify(this.lockEvent)}`)
+              + ` lockEvent: ${toLogText(this.lockEvent)}`)
           }
           await this.debugLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}`)
           await this.debugLog(`LockTargetState: ${this.LockMechanism.LockTargetState}`)
@@ -358,7 +359,7 @@ export class LockMechanism extends deviceBase {
           await this.debugLog(`ContactSensorState: ${this.ContactSensor.ContactSensorState}`)
         }
       } else {
-        await this.debugWarnLog(`lovckEvent state: ${JSON.stringify(this.lockStatus)}`)
+        await this.debugWarnLog(`lovckEvent state: ${toLogText(this.lockStatus)}`)
       }
     }
   }
@@ -404,7 +405,7 @@ export class LockMechanism extends deviceBase {
    * (which would re-fetch).
    */
   async applyRefresh(lockDetails: lockDetails): Promise<void> {
-    await this.debugSuccessLog(`(applyRefresh) lockDetails: ${JSON.stringify(lockDetails)}`)
+    await this.debugSuccessLog(`(applyRefresh) lockDetails: ${toLogText(lockDetails)}`)
     this.lockDetails = lockDetails
     this.lockStatus = lockDetails.LockStatus
     const bridgeStatus = lockDetails.Bridge?.status?.current
@@ -697,7 +698,7 @@ export class LockMechanism extends deviceBase {
       })
 
       this.pubnubUnsubscribe = await this.pubnubAugust.subscribe(this.device.lockId, async (AugustEvent: lockEvent, timestamp: Date) => {
-        await this.debugLog(`AugustEvent: ${JSON.stringify(AugustEvent)}, ${JSON.stringify(timestamp)}`)
+        await this.debugLog(`AugustEvent: ${toLogText(AugustEvent)}, ${JSON.stringify(timestamp)}`)
         // Update HomeKit
         this.lockEvent = AugustEvent
         await this.parseEventStatus()
