@@ -60,8 +60,8 @@ export class LockMechanism extends deviceBase {
   // Lock Updates
   lockUpdateInProgress: boolean
   doLockUpdate: any
-  // Resolvers for setLockTargetState() calls waiting on the next pushChanges()
-  private pendingLockUpdates: Array<() => void> = []
+  // Answers for setLockTargetState() calls waiting on the next pushChanges()
+  private pendingLockUpdates: Array<(failed?: boolean) => void> = []
   // When the current HomeKit lock/unlock command arrived, for timing logs
   private commandStartedAt?: number
   private confirmTimer?: ReturnType<typeof setTimeout>
@@ -209,23 +209,36 @@ export class LockMechanism extends deviceBase {
     // Watch for Lock change events
     // We put in a debounce of 100ms so we don't make duplicate calls
     if (!device.lock?.hide_lock) {
+      let lastCommand = 0
       this.doLockUpdate
         .pipe(
           tap(() => {
+            lastCommand++
             this.lockUpdateInProgress = true
           }),
           debounceTime(this.devicePushRate * 1000),
         )
         .subscribe(async () => {
+          // A new command can come in while August is still busy with this one.
+          // It gets its own answer, and its target state must stay as it is:
+          // that is what will be sent to the lock.
+          const command = lastCommand
+          const waiting = this.pendingLockUpdates.splice(0)
+          let sent = false
           try {
-            await this.pushChanges()
+            sent = await this.pushChanges()
           } catch (e: any) {
             await this.statusCode('pushChanges', e)
             await this.errorLog(`doLockUpdate pushChanges: ${e.message ?? e}`)
           }
-          this.lockUpdateInProgress = false
-          for (const resolve of this.pendingLockUpdates.splice(0)) {
-            resolve()
+          if (command === lastCommand) {
+            this.lockUpdateInProgress = false
+            if (!sent) {
+              await this.resetTargetState()
+            }
+          }
+          for (const answer of waiting) {
+            answer(!sent)
           }
         })
     }
@@ -418,11 +431,12 @@ export class LockMechanism extends deviceBase {
 
   /**
    * Pushes the requested changes to the August API
+   * @returns whether August carried out the command
    */
-  async pushChanges(): Promise<void> {
+  async pushChanges(): Promise<boolean> {
     if (!this.LockMechanism) {
       await this.errorLog(`lockTargetState: ${JSON.stringify(this.LockMechanism)}`)
-      return
+      return false
     }
     const targetState = this.LockMechanism.LockTargetState
     const currentState = this.LockMechanism.LockCurrentState
@@ -438,15 +452,16 @@ export class LockMechanism extends deviceBase {
 
     if (!this.platform.connectivity) {
       await this.errorLog('pushChanges: connectivity not initialized')
-      return
+      return false
     }
 
+    let sent = false
     const sentAt = Date.now()
     try {
       // throwOnOffline:true: user-initiated lock/unlock should fail
       // visibly to HomeKit when the network is down rather than
       // silently dropping the request. The ConnectivityManager
-      // classifies the error and updates state, but we re-raise so
+      // classifies the error and updates state, and we return false so
       // HomeKit sees a real failure.
       //
       // The manager handles auth/network failures internally
@@ -466,6 +481,7 @@ export class LockMechanism extends deviceBase {
         },
         { throwOnOffline: true },
       )
+      sent = true
       const settled = await this.applyOperationResult(result)
       await this.setBridgeOffline(false, `${this.actionName(targetState).toLowerCase()} succeeded`)
       const info = result as { info?: { duration?: number }, retryCount?: number } | undefined
@@ -493,6 +509,24 @@ export class LockMechanism extends deviceBase {
         + ` (August call took ${seconds(Date.now() - sentAt)}): ${e.message ?? e}`)
     }
     this.scheduleConfirmCheck(targetState)
+    return sent
+  }
+
+  /**
+   * After a failed command: set the target to the real state, so HomeKit does
+   * not stay on Locking or Unlocking. This only changes what HomeKit shows,
+   * nothing is sent to the lock.
+   */
+  private async resetTargetState(): Promise<void> {
+    if (!this.LockMechanism) {
+      return
+    }
+    const { SECURED, UNSECURED } = this.hap.Characteristic.LockCurrentState
+    const { LockCurrentState } = this.LockMechanism
+    if (LockCurrentState === SECURED || LockCurrentState === UNSECURED) {
+      this.LockMechanism.LockTargetState = LockCurrentState
+      await this.updateHomeKitCharacteristics()
+    }
   }
 
   /**
@@ -634,19 +668,21 @@ export class LockMechanism extends deviceBase {
       // Sent". HomeKit gives up on a write after about 10s, so stop waiting
       // after SET_WAIT_MS and let the request finish in the background.
       let timer: ReturnType<typeof setTimeout> | undefined
-      const done = new Promise<void>(resolve => this.pendingLockUpdates.push(resolve))
-      const timeout = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, SET_WAIT_MS)
+      const done = new Promise<'failed' | 'done'>(resolve => this.pendingLockUpdates.push(failed => resolve(failed
+        ? 'failed'
+        : 'done')))
+      const timeout = new Promise<'waiting'>((resolve) => {
+        timer = setTimeout(resolve, SET_WAIT_MS, 'waiting')
       })
       this.doLockUpdate.next()
-      const answered = await Promise.race([
-        done.then(() => true),
-        timeout.then(() => false),
-      ])
+      const answer = await Promise.race([done, timeout])
       clearTimeout(timer)
-      if (!answered) {
+      if (answer === 'waiting') {
         await this.warnLog(`HomeKit ${this.actionName(value)}: no answer from August after ${seconds(SET_WAIT_MS)},`
           + ' answered HomeKit anyway and the request carries on in the background')
+      }
+      if (answer === 'failed') {
+        throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
       }
       this.throwIfBridgeOffline()
     }

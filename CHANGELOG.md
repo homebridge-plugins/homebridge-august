@@ -1,3 +1,9 @@
+## v3.5.6 (Pending Release)
+
+### Changed
+
+- fix: tell homekit when a lock or unlock failed, and go back to the real state
+
 ## v3.5.5 (2026-12-29)
 
 ### Changed
