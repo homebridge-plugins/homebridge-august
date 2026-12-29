@@ -249,7 +249,9 @@ describe('august cannot be reached while homebridge runs', () => {
       void new AugustMatterPlatform(log, config, api)
       await listeners.didFinishLaunching()
       await vi.advanceTimersByTimeAsync(0)
+      // Not known at first, as the search for the locks did not say it here
       expect(pushed()).toEqual([
+        { lockState: 0 },
         { lockState: 1 },
       ])
       matter.updateAccessoryState.mockClear()
@@ -267,6 +269,7 @@ describe('august cannot be reached while homebridge runs', () => {
       internetIsBack('unlocked')
       await vi.advanceTimersByTimeAsync(12_000)
       expect(pushed()).toEqual([
+        { lockState: 2 },
         { lockState: 2 },
         { reachable: true },
       ])

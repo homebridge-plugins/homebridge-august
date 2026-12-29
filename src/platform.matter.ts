@@ -5,12 +5,14 @@
 import type { MatterAccessory, MatterAPI, PlatformAccessory } from 'homebridge'
 import type { Subscription } from 'rxjs'
 
+import type { LockPosition } from './lock-state.js'
 import type { device, devicesConfig, lockEvent } from './settings.js'
 
 import August from 'august-yale'
 import { timer } from 'rxjs'
 import { exhaustMap } from 'rxjs/operators'
 
+import { doorPosition, eventTime, isNews, lockPosition, statusTime } from './lock-state.js'
 import { AugustPlatform } from './Platform.HAP.js'
 import { toLogText } from './redact.js'
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
@@ -69,9 +71,13 @@ export class AugustMatterPlatform extends AugustPlatform {
   // the polling timer keeps firing forever even after the accessory is gone.
   private readonly matterPollingSubscriptions: Map<string, Subscription> = new Map()
 
-  // Locks (accessory UUIDs) with an up to date lock state: read from August, and
-  // kept so by the lock events since. For the others the next poll reads it.
-  private readonly matterStateRead: Set<string> = new Set()
+  // What is known about each lock, keyed by accessory UUID, and when that is from
+  // by the clock of August. The time is 0 when nothing is known, and then any poll
+  // will do.
+  private readonly matterStates: Map<string, { at: number, lockState: number }> = new Map()
+
+  // Locks (accessory UUIDs) with a bridge that is offline
+  private readonly matterBridgesOffline: Set<string> = new Set()
 
   // The locks registered in this run, keyed by accessory UUID
   private readonly matterLocks: Map<string, device & devicesConfig> = new Map()
@@ -227,10 +233,14 @@ export class AugustMatterPlatform extends AugustPlatform {
                 { throwOnOffline: true },
               )
             } catch (e: any) {
+              if (/bridge is offline/i.test(e?.message ?? '')) {
+                await this.setMatterBridgeOffline(true, device, uuid, matterApi)
+              }
               throw this.commandError('lockDoor', displayName, e)
             }
             await this.successLog(`Matter: Locked ${displayName}`)
             await this.pushCommandedState(uuid, matterApi, matterApi.types.DoorLock.LockState.Locked)
+            await this.setMatterBridgeOffline(false, device, uuid, matterApi)
           },
           unlockDoor: async () => {
             try {
@@ -244,10 +254,14 @@ export class AugustMatterPlatform extends AugustPlatform {
                 { throwOnOffline: true },
               )
             } catch (e: any) {
+              if (/bridge is offline/i.test(e?.message ?? '')) {
+                await this.setMatterBridgeOffline(true, device, uuid, matterApi)
+              }
               throw this.commandError('unlockDoor', displayName, e)
             }
             await this.successLog(`Matter: Unlocked ${displayName}`)
             await this.pushCommandedState(uuid, matterApi, matterApi.types.DoorLock.LockState.Unlocked)
+            await this.setMatterBridgeOffline(false, device, uuid, matterApi)
           },
         },
       },
@@ -265,6 +279,16 @@ export class AugustMatterPlatform extends AugustPlatform {
     this.matterLocks.set(uuid, device)
 
     await this.removeReplacedHapAccessory(uuid, displayName, matterApi)
+
+    // Homebridge gives a restored lock the state it had in the last run, which can
+    // be Locked. Replace it with what August said a moment ago, or with unknown.
+    this.forgetMatterState(uuid, matterApi)
+    try {
+      await this.applyMatterDetails({ ...device, LockStatus: device.LockStatus && { ...device.LockStatus } }, device, uuid, matterApi)
+    } catch (e: any) {
+      // The first poll does the same, and the other locks still have to be set up
+      await this.debugLog(`Matter: could not push the first state of ${displayName}: ${e?.message ?? e}`)
+    }
 
     // Subscribe to August real-time events for instant state updates
     await this.subscribeAugustMatter(device, uuid, matterApi)
@@ -317,7 +341,9 @@ export class AugustMatterPlatform extends AugustPlatform {
       return
     }
     if (offline) {
-      this.matterStateRead.clear()
+      for (const uuid of this.matterLocks.keys()) {
+        this.forgetMatterState(uuid, matterApi)
+      }
     }
     for (const [uuid, device] of this.matterLocks) {
       try {
@@ -327,15 +353,69 @@ export class AugustMatterPlatform extends AugustPlatform {
       } catch (e: any) {
         await this.debugLog(`Matter: refresh after an outage failed for ${device.LockName}: ${e?.message ?? e}`)
       }
-      // The connection can have changed again while the state was read
-      const reachable = this.connectivity?.getState() !== 'offline'
-      try {
-        await matterApi.updateAccessoryState(uuid, 'bridgedDeviceBasicInformation', { reachable })
-      } catch (e: any) {
-        await this.debugLog(`Matter: could not show ${device.LockName} as ${reachable
-          ? 'reachable'
-          : 'not reachable'}: ${e?.message ?? e}`)
+      if (!offline) {
+        // Also when the read failed: then it is not known, and no longer Locked
+        await this.pushMatterState(uuid, matterApi)
       }
+      await this.pushMatterReachable(device, uuid, matterApi)
+    }
+  }
+
+  /** Shows whether the state of a lock can be known right now. */
+  private async pushMatterReachable(device: device & devicesConfig, uuid: string, matterApi: MatterAPI): Promise<void> {
+    // Read here, as the connection can have changed again in the meantime
+    const reachable = this.connectivity?.getState() !== 'offline' && !this.matterBridgesOffline.has(uuid)
+    try {
+      await matterApi.updateAccessoryState(uuid, 'bridgedDeviceBasicInformation', { reachable })
+    } catch (e: any) {
+      await this.debugLog(`Matter: could not show ${device.LockName} as ${reachable
+        ? 'reachable'
+        : 'not reachable'}: ${e?.message ?? e}`)
+    }
+  }
+
+  /**
+   * Records whether the bridge of a lock is offline. August then only has the
+   * last state that the bridge sent, which can be long out of date. Coming back,
+   * push the state first.
+   */
+  private async setMatterBridgeOffline(
+    offline: boolean,
+    device: device & devicesConfig,
+    uuid: string,
+    matterApi: MatterAPI,
+  ): Promise<void> {
+    if (offline === this.matterBridgesOffline.has(uuid)) {
+      return
+    }
+    if (offline) {
+      this.matterBridgesOffline.add(uuid)
+      this.forgetMatterState(uuid, matterApi)
+      await this.warnLog(`Matter: the bridge of ${device.LockName} is offline, showing the lock as not reachable until it reconnects`)
+    } else {
+      this.matterBridgesOffline.delete(uuid)
+      await this.infoLog(`Matter: the bridge of ${device.LockName} is back online`)
+    }
+    await this.pushMatterReachable(device, uuid, matterApi)
+  }
+
+  /** From here on the lock can move without the plugin hearing of it. */
+  private forgetMatterState(uuid: string, matterApi: MatterAPI): void {
+    this.matterStates.set(uuid, { at: 0, lockState: matterApi.types.DoorLock.LockState.NotFullyLocked })
+  }
+
+  /** Push what is known about a lock. Homebridge does nothing when it already shows that. */
+  private async pushMatterState(uuid: string, matterApi: MatterAPI): Promise<void> {
+    const known = this.matterStates.get(uuid)
+    if (!known) {
+      return
+    }
+    const { lockState } = known
+    try {
+      await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
+      await this.debugLog(`Matter: Updated lockState to ${lockState} for ${this.matterLocks.get(uuid)?.LockName ?? uuid}`)
+    } catch (e: any) {
+      await this.errorLog(`Matter: updateAccessoryState failed: ${e.message ?? e}`)
     }
   }
 
@@ -354,12 +434,9 @@ export class AugustMatterPlatform extends AugustPlatform {
    * problem here must not report the command as failed.
    */
   private async pushCommandedState(uuid: string, matterApi: MatterAPI, lockState: number): Promise<void> {
-    this.matterStateRead.add(uuid)
-    try {
-      await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
-    } catch (e: any) {
-      await this.errorLog(`Matter: updateAccessoryState failed: ${e.message ?? e}`)
-    }
+    // From before the command: the first newer poll will do, but not one without a time
+    this.matterStates.set(uuid, { at: this.matterStates.get(uuid)?.at || 1, lockState })
+    await this.pushMatterState(uuid, matterApi)
   }
 
   /**
@@ -385,19 +462,23 @@ export class AugustMatterPlatform extends AugustPlatform {
           this.matterPubNubUnsubscribes.delete(uuid)
         }
         const normalizedCredentials = await this.getNormalizedCredentials()
-        const unsubscribe = await August.subscribe(normalizedCredentials, device.lockId, async (augustEvent: lockEvent) => {
+        const unsubscribe = await August.subscribe(normalizedCredentials, device.lockId, async (augustEvent: lockEvent, timetoken: string) => {
           await this.debugLog(`Matter AugustEvent: ${toLogText(augustEvent)}`)
-          if (augustEvent.state) {
-            if (augustEvent.state.locked || augustEvent.state.unlocked) {
-              this.matterStateRead.add(uuid)
-            }
-            const lockState = this.mapLockState(augustEvent.state, matterApi)
-            try {
-              await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
-              await this.debugLog(`Matter: Updated lockState to ${lockState} for ${device.LockName}`)
-            } catch (e: any) {
-              await this.errorLog(`Matter: updateAccessoryState failed: ${e.message ?? e}`)
-            }
+          const position = lockPosition(augustEvent)
+          if (position) {
+            this.matterStates.set(uuid, {
+              // While the lock moves, the first newer poll will do
+              at: position === 'moving'
+                ? this.matterStates.get(uuid)?.at ?? 0
+                : eventTime(timetoken),
+              lockState: this.mapLockState(position, matterApi),
+            })
+            await this.pushMatterState(uuid, matterApi)
+          }
+          // Only the bridge can have sent news about the lock or the door, so it is
+          // back online. Another event can be about the bridge going offline.
+          if (position || doorPosition(augustEvent)) {
+            await this.setMatterBridgeOffline(false, device, uuid, matterApi)
           }
         })
         if (typeof unsubscribe === 'function') {
@@ -410,24 +491,16 @@ export class AugustMatterPlatform extends AugustPlatform {
   }
 
   /**
-   * Map an August lock state (from details() or a PubNub event) to a Matter
-   * DoorLock.LockState enum value.
-   *
-   * If both `locked` and `unlocked` are set simultaneously (unexpected), we
-   * treat the lock as Locked (fail-safe). If neither is set, we report
-   * NotFullyLocked, which is the correct Matter state for "position unknown".
+   * Map what August says about a lock to a Matter DoorLock.LockState enum value.
+   * NotFullyLocked is the Matter state for a position that is not known.
    */
-  private mapLockState(
-    state: { locked?: boolean, unlocked?: boolean },
-    matterApi: MatterAPI,
-  ): number {
-    if (state.locked) {
-      return matterApi.types.DoorLock.LockState.Locked
-    }
-    if (state.unlocked) {
-      return matterApi.types.DoorLock.LockState.Unlocked
-    }
-    return matterApi.types.DoorLock.LockState.NotFullyLocked
+  private mapLockState(position: LockPosition, matterApi: MatterAPI): number {
+    const { Locked, NotFullyLocked, Unlocked } = matterApi.types.DoorLock.LockState
+    return position === 'locked'
+      ? Locked
+      : position === 'unlocked'
+        ? Unlocked
+        : NotFullyLocked
   }
 
   /**
@@ -457,8 +530,16 @@ export class AugustMatterPlatform extends AugustPlatform {
       // failed and the manager has already taken care of state.
       return
     }
-    const details = lockDetails as any
+    await this.applyMatterDetails(lockDetails, device, uuid, matterApi)
+  }
 
+  /** Take over what August says in the details of a lock. */
+  private async applyMatterDetails(
+    details: any,
+    device: device & devicesConfig,
+    uuid: string,
+    matterApi: MatterAPI,
+  ): Promise<void> {
     // Battery -> PowerSource. August reports `battery` as a 0..1 fraction;
     // Matter batPercentRemaining is half-percent (0..200). Mirror the HAP
     // Battery service's <15% low threshold. The /locks/{id} detail carries
@@ -479,23 +560,35 @@ export class AugustMatterPlatform extends AugustPlatform {
       await this.debugLog(`Matter: Poll updated battery to ${Math.round(pct * 100)}% for ${device.LockName}`)
     }
 
-    // The details have the state only as a text. An event is newer than a poll
-    // that was already on its way, so the text is only used without one. A text
-    // like 'unknown' says nothing, and leaves the state as it is.
-    const status = details.LockStatus
-    if (status && !status.state && !this.matterStateRead.has(uuid)) {
-      this.augustConfig?.addSimpleProps(status)
-      if (!status.state?.locked && !status.state?.unlocked) {
-        return
-      }
-      this.matterStateRead.add(uuid)
-    }
-    if (!status?.state) {
+    const bridgeStatus = details.Bridge?.status?.current
+    if (bridgeStatus === 'offline') {
+      await this.setMatterBridgeOffline(true, device, uuid, matterApi)
       return
     }
-    const lockState = this.mapLockState(status.state, matterApi)
-    await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
-    await this.debugLog(`Matter: Poll updated lockState to ${lockState} for ${device.LockName}`)
+    const status = details.LockStatus
+    if (status) {
+      // The details have the state only as a text
+      if (!status.state) {
+        this.augustConfig?.addSimpleProps(status)
+      }
+      const at = statusTime(status)
+      const position = lockPosition(status) ?? 'unknown'
+      // August gives no time with the state of a lock that it cannot reach
+      const lost = position === 'unknown' && Number.isNaN(at)
+      const knownAt = this.matterStates.get(uuid)?.at ?? 0
+      if (lost || isNews(at, knownAt)) {
+        this.matterStates.set(uuid, {
+          at: position === 'moving'
+            ? knownAt
+            : at || 0,
+          lockState: this.mapLockState(position, matterApi),
+        })
+      }
+    }
+    await this.pushMatterState(uuid, matterApi)
+    if (bridgeStatus === 'online') {
+      await this.setMatterBridgeOffline(false, device, uuid, matterApi)
+    }
   }
 
   /**
@@ -580,7 +673,8 @@ export class AugustMatterPlatform extends AugustPlatform {
       this.matterPubNubUnsubscribes.delete(uuid)
     }
 
-    this.matterStateRead.delete(uuid)
+    this.matterStates.delete(uuid)
+    this.matterBridgesOffline.delete(uuid)
     this.matterLocks.delete(uuid)
 
     // Registered Matter accessory

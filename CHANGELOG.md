@@ -9,6 +9,7 @@
 - fix: show the door as closed only when august says so, and add no door sensor without one
 - fix(matter): wait longer each time august refuses to give the state of a lock
 - fix: use a newer state from august after a lock event, and never show an unknown lock as locked
+- fix(matter): show a lock that august does not know as not fully locked, or not reachable
 
 ## v3.5.6 (2026-12-29)
 

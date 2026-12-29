@@ -364,9 +364,14 @@ describe('augustMatterPlatform', () => {
         unlock: vi.fn(async () => {}),
       }
       const execute = vi.fn(async (_label: string, fn: (c: any) => Promise<unknown>) => fn(client))
-      ;(platform as any).connectivity = { execute }
+      ;(platform as any).connectivity = {
+        execute,
+        getState: () => 'healthy',
+      }
       await (platform as any).Lock(device)
       const { handlers } = mockMatterApi.registerPlatformAccessories.mock.calls[0][2][0]
+      // The first state of a new lock
+      mockMatterApi.updateAccessoryState.mockClear()
       return { client, execute, handlers: handlers.doorLock }
     }
 
@@ -387,7 +392,7 @@ describe('augustMatterPlatform', () => {
       ['unlockDoor', 'unlock'],
     ] as const)('%s passes a failure on, without a new state', async (command, method) => {
       const { client, handlers } = await setup()
-      const apiError = Object.assign(new Error('bridge is offline'), {
+      const apiError = Object.assign(new Error('no answer'), {
         headers: { 'x-august-access-token': 'secret' },
       })
       client[method].mockRejectedValueOnce(apiError)
@@ -395,13 +400,42 @@ describe('augustMatterPlatform', () => {
       const error = await handlers[command]().catch((e: unknown) => e)
 
       expect(error).toBeInstanceOf(Error)
-      expect(error.message).toBe(`Matter: ${command} failed for Front Door: bridge is offline`)
+      expect(error.message).toBe(`Matter: ${command} failed for Front Door: no answer`)
       // Homebridge prints the whole error, so the request must not be in it.
       expect(inspect(error)).not.toContain('secret')
       expect(mockMatterApi.updateAccessoryState).not.toHaveBeenCalled()
       expect(mockLog.success).not.toHaveBeenCalled()
       // Homebridge logs what a handler throws, so the plugin does not.
       expect(mockLog.error).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['lockDoor', 'lock', 1],
+      ['unlockDoor', 'unlock', 2],
+    ] as const)('%s shows the lock as not reachable when its bridge is offline, until a command works', async (command, method, lockState) => {
+      const { client, handlers } = await setup()
+      const reachable = (value: boolean) => [
+        'matter-uuid-lock-abc',
+        'bridgedDeviceBasicInformation',
+        { reachable: value },
+      ]
+      client[method].mockRejectedValueOnce(new Error('Bridge is offline'))
+
+      await expect(handlers[command]()).rejects.toThrow('Bridge is offline')
+      expect(mockMatterApi.updateAccessoryState.mock.calls).toEqual([
+        reachable(false),
+      ])
+      mockMatterApi.updateAccessoryState.mockClear()
+
+      await handlers[command]()
+      expect(mockMatterApi.updateAccessoryState.mock.calls).toEqual([
+        [
+          'matter-uuid-lock-abc',
+          'doorLock',
+          { lockState },
+        ],
+        reachable(true),
+      ])
     })
 
     it.each(['lockDoor', 'unlockDoor'] as const)('%s fails when there is no connection yet', async (command) => {
@@ -1026,62 +1060,229 @@ describe('augustMatterPlatform', () => {
     })
   })
 
-  describe('fetchAndUpdateMatterLockState (status text of the details)', () => {
+  describe('the state of a lock', () => {
+    const EVENT_AT = Date.parse('2026-12-29T12:00:00.000Z')
     const device = { lockId: 'lock-1', LockName: 'Front Door' } as any
-    let status: string
+    const uuid = 'matter-uuid-lock-1'
+    let details: any
+    let connection: string
+    let onEvent: (event: object, timetoken?: string) => Promise<void>
 
-    beforeEach(() => {
-      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
-      platform.augustConfig = {
-        // What august-yale does: the text of the status as separate flags
-        addSimpleProps: (x: any) => {
-          x.state = {
-            locked: x.status === 'locked',
-            unlocked: x.status === 'unlocked',
+    /** What august said, `seconds` after EVENT_AT. */
+    const answer = (status: string, seconds?: number, bridge?: string) => ({
+      LockStatus: {
+        status,
+        ...(seconds === undefined
+          ? {}
+          : {
+              dateTime: new Date(EVENT_AT + seconds * 1000).toISOString(),
+            }),
+      },
+      ...(bridge
+        ? {
+            Bridge: {
+              status: { current: bridge },
+            },
           }
-        },
-      } as any
+        : {}),
+    })
+    /** What august-yale does: the text of the status as separate flags. */
+    const addSimpleProps = (x: any) => {
+      x.state = {
+        locked: x.status === 'locked',
+        unlocked: x.status === 'unlocked',
+        locking: x.status === 'locking',
+        unlocking: x.status === 'unlocking',
+      }
+    }
+
+    /** Set up the lock. `fromSearch` is what august said about it in the search for the locks. */
+    async function start(fromSearch: object = {}) {
+      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
+      ;(platform as any).startMatterStatusPolling = vi.fn()
+      platform.augustCredentials = vi.fn()
+      platform.augustConfig = { addSimpleProps } as any
+      connection = 'healthy'
       const client = {
-        details: async () => ({
-          LockStatus: { status },
-        }),
+        details: async () => details,
       }
       ;(platform as any).connectivity = {
+        getState: () => connection,
         execute: async (_label: string, fn: (c: any) => Promise<any>) => fn(client),
       }
-    })
-
-    const poll = () => platform.fetchAndUpdateMatterLockState(device, 'uuid-1', mockMatterApi)
-
-    it('is read once, when no event has come yet', async () => {
-      status = 'unknown'
-      await poll()
-      expect(mockMatterApi.updateAccessoryState).not.toHaveBeenCalled()
-
-      status = 'unlocked'
-      await poll()
-      await poll()
-      expect(mockMatterApi.updateAccessoryState.mock.calls).toEqual([
-        [
-          'uuid-1',
-          'doorLock',
-          { lockState: 2 },
-        ],
-      ])
-    })
-
-    it('does not replace the state of a lock event', async () => {
-      platform.augustCredentials = vi.fn()
-      await (platform as any).subscribeAugustMatter(device, 'uuid-1', mockMatterApi)
-      const onEvent = vi.mocked(August.subscribe).mock.lastCall![2] as any
-      await onEvent({
-        state: { locked: false, unlocked: true },
+      await (platform as any).Lock({
+        ...device,
+        ...fromSearch,
       })
-      mockMatterApi.updateAccessoryState.mockClear()
+      onEvent = (event, timetoken = `${EVENT_AT}0000`) => {
+        addSimpleProps(event)
+        return (vi.mocked(August.subscribe).mock.lastCall![2] as any)(event, timetoken)
+      }
+    }
 
-      status = 'locked'
-      await poll()
-      expect(mockMatterApi.updateAccessoryState).not.toHaveBeenCalled()
+    const poll = (x: object) => {
+      details = x
+      return platform.fetchAndUpdateMatterLockState(device, uuid, mockMatterApi)
+    }
+    /** The changes that were pushed since the last look: lock states, and true or false for reachable. */
+    function pushed() {
+      const values = mockMatterApi.updateAccessoryState.mock.calls
+        .map(([, , state]: [string, string, any]) => state.lockState ?? state.reachable)
+      mockMatterApi.updateAccessoryState.mockClear()
+      return values.filter((x: unknown, i: number) => x !== values[i - 1])
+    }
+
+    it.each([
+      [
+        'locked',
+        answer('locked'),
+        1,
+      ],
+      [
+        'unlocked',
+        answer('unlocked'),
+        2,
+      ],
+      [
+        'unknown',
+        answer('unknown'),
+        0,
+      ],
+      [
+        'jammed',
+        answer('FAILED_BRIDGE_ERROR_LOCK_JAMMED'),
+        0,
+      ],
+      ['not given', {}, 0],
+    ])('is pushed at the start, over the one that homebridge saved (%s)', async (_name, fromSearch, lockState) => {
+      await start(fromSearch)
+      expect(pushed()).toEqual([lockState])
+    })
+
+    it('that cannot be pushed at the start does not stop the setup', async () => {
+      mockMatterApi.updateAccessoryState.mockRejectedValueOnce(new Error('not ready'))
+      await expect(start({
+        battery: 0.5,
+        ...answer('locked'),
+      })).resolves.toBeUndefined()
+      expect((platform as any).startMatterStatusPolling).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      [
+        'newer, as an event was missed, is used',
+        answer('unlocked', 1),
+        2,
+      ],
+      [
+        'older is not used',
+        answer('unlocked', -1),
+        1,
+      ],
+      [
+        'without a time is not used',
+        answer('unlocked'),
+        1,
+      ],
+      [
+        'newer that does not know the lock takes locked away',
+        answer('unknown', 1),
+        0,
+      ],
+      [
+        'that lost the lock takes locked away',
+        answer('unknown'),
+        0,
+      ],
+    ])('after an event: a poll that is %s', async (_name, polled, lockState) => {
+      await start(answer('unlocked', -60))
+      await onEvent({ status: 'locked' })
+      expect(pushed()).toEqual([2, 1])
+      await poll(polled)
+      expect(pushed()).toEqual([lockState])
+    })
+
+    it.each([
+      [
+        'unlocked',
+        [2],
+      ],
+      [
+        'unlocking',
+        [0],
+      ],
+      [
+        'unknown',
+        [0],
+      ],
+      [
+        'kAugLockState_UnknownStaticPosition',
+        [0],
+      ],
+      ['associated_bridge_online', []],
+      [undefined, []],
+    ])('after an event with %s', async (status, expected) => {
+      await start(answer('locked', -60))
+      expect(pushed()).toEqual([1])
+      await onEvent({ status, doorState: 'open' })
+      expect(pushed()).toEqual(expected)
+    })
+
+    it('is not locked when august says locked and unlocked', async () => {
+      await start()
+      await poll({
+        LockStatus: {
+          state: { locked: true, unlocked: true },
+        },
+      })
+      expect(pushed()).toEqual([0])
+    })
+
+    it('is not reachable while the bridge is offline, and read again before it is', async () => {
+      await start(answer('locked', -60, 'online'))
+      expect(pushed()).toEqual([1])
+      await poll(answer('locked', -60, 'offline'))
+      await poll(answer('locked', -60, 'offline'))
+      expect(pushed()).toEqual([false])
+      await poll(answer('unlocked', -30, 'online'))
+      expect(pushed()).toEqual([2, true])
+    })
+
+    it('is not reachable when the bridge is offline from the start', async () => {
+      await start(answer('locked', -60, 'offline'))
+      expect(pushed()).toEqual([false])
+    })
+
+    it('is reachable again after an event about the lock, not after one about the bridge', async () => {
+      await start(answer('locked', -60, 'offline'))
+      pushed()
+      await onEvent({ status: 'associated_bridge_offline' })
+      expect(pushed()).toEqual([])
+      await onEvent({ status: 'unlocked' })
+      expect(pushed()).toEqual([2, true])
+    })
+
+    it('stays not reachable when the connection is back but the bridge is not', async () => {
+      await start(answer('locked', -60, 'offline'))
+      details = answer('locked', -60, 'offline')
+      connection = 'offline'
+      await (platform as any).connectionChanged(true)
+      connection = 'healthy'
+      await (platform as any).connectionChanged(false)
+      expect(pushed()).not.toContain(true)
+    })
+
+    it('is no longer locked when august does not answer after an outage', async () => {
+      await start(answer('locked', -60))
+      connection = 'offline'
+      await (platform as any).connectionChanged(true)
+      expect(pushed()).toEqual([1, false])
+      connection = 'healthy'
+      ;(platform as any).connectivity.execute = async () => {
+        throw new Error('429')
+      }
+      await (platform as any).connectionChanged(false)
+      expect(pushed()).toEqual([0, true])
     })
   })
 })
