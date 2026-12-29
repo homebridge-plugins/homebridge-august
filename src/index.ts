@@ -13,8 +13,11 @@ import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 function createAugustPlatformProxy(api: API) {
   return function AugustPlatformProxy(log: Logging, config: PlatformConfig, apiInner: API) {
     const disableMatter = config?.options?.disableMatter
+    // Matter is then only there for accessories with a Matter bridge of their
+    // own, such as a robot vacuum. Homebridge drops a lock without an error.
+    const externalsOnly = api.isMatterExternalsOnly?.()
 
-    if (api.isMatterAvailable?.() && api.isMatterEnabled?.() && !disableMatter) {
+    if (api.isMatterAvailable?.() && api.isMatterEnabled?.() && !externalsOnly && !disableMatter) {
       return new AugustMatterPlatform(log, config, apiInner)
     }
 

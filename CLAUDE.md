@@ -21,7 +21,7 @@ Homebridge dynamic platform plugin (`platform: "August"`, package `@homebridge-p
 
 ### HAP/Matter platform selection (`src/index.ts`)
 
-Registers a proxy constructor: `AugustMatterPlatform` (`src/platform.matter.ts`, extends `AugustPlatform`) is used automatically when Homebridge reports Matter available+enabled, unless `options.disableMatter` is set; otherwise the HAP `AugustPlatform` (`src/Platform.HAP.ts`). Note the auto-on default — the opposite of some sibling plugins where Matter is opt-in.
+Registers a proxy constructor: `AugustMatterPlatform` (`src/platform.matter.ts`, extends `AugustPlatform`) is used automatically when Homebridge reports Matter available+enabled, unless Matter is in `externalsOnly` mode or `options.disableMatter` is set; otherwise the HAP `AugustPlatform` (`src/Platform.HAP.ts`). Note the auto-on default — the opposite of some sibling plugins where Matter is opt-in.
 
 ### Authentication
 
