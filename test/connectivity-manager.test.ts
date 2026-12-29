@@ -486,6 +486,109 @@ describe('connectivityManager', () => {
     })
   })
 
+  describe('a login that august refuses', () => {
+    const refused = () => Object.assign(new Error('Unauthorized'), { statusCode: 401 })
+    let log: ReturnType<typeof makeLog>
+    let m: ConnectivityManager
+    let answer: () => Promise<unknown>
+    let asked: number
+
+    beforeEach(async () => {
+      log = makeLog()
+      asked = 0
+      answer = async () => {
+        throw refused()
+      }
+      const ask = () => {
+        asked++
+        return answer()
+      }
+      m = new ConnectivityManager(log, fakeCredentials, (client) => {
+        if (client) {
+          Object.assign(client, { locks: ask, details: ask })
+        }
+      })
+      await m.init()
+    })
+
+    afterEach(() => m.shutdown())
+
+    /** What the poller does. */
+    async function poll(times: number) {
+      for (let i = 0; i < times; i++) {
+        await m.execute('poll', client => client.details('lock-1'))
+        await vi.advanceTimersByTimeAsync(0)
+      }
+    }
+    const errors = () => log._calls.filter(x => x.level === 'error').map(x => x.msg)
+
+    it('is reported once after three in a row, and then only tried every five minutes', async () => {
+      await poll(2)
+      expect(m.getState()).toBe('healthy')
+      expect(errors()).toEqual([])
+
+      await poll(1)
+      expect(m.getState()).toBe('offline')
+      expect(errors()).toEqual([
+        expect.stringContaining('Check the email or phone number and the password'),
+      ])
+
+      await poll(20)
+      expect(asked).toBe(3)
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000)
+      // Twelve times five minutes, give or take the jitter
+      expect(asked - 3).toBeGreaterThanOrEqual(10)
+      expect(asked - 3).toBeLessThanOrEqual(14)
+      expect(errors()).toHaveLength(1)
+    })
+
+    it('works again by itself when august accepts it later', async () => {
+      await poll(3)
+      answer = async () => ({})
+      await vi.advanceTimersByTimeAsync(331_000)
+      expect(m.getState()).toBe('healthy')
+    })
+
+    it('is not counted when a session just expired, however often', async () => {
+      for (let day = 0; day < 5; day++) {
+        answer = async () => {
+          throw refused()
+        }
+        await poll(2)
+        answer = async () => ({})
+        await poll(1)
+      }
+      expect(m.getState()).toBe('healthy')
+      expect(errors()).toEqual([])
+    })
+
+    it('counts once for several calls with the same session', async () => {
+      await Promise.all(Array.from({ length: 5 }, () => m.execute('poll', client => client.details('lock-1'))))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(m.getState()).toBe('healthy')
+      expect(errors()).toEqual([])
+    })
+
+    it('gets a new session when the old one expired during an outage', async () => {
+      const { NetworkError } = await import('august-yale')
+      const old = m.getClient()
+      answer = async () => {
+        throw new NetworkError('socket hang up')
+      }
+      await poll(1)
+      // The network is back, but August only accepts a new session
+      answer = async () => {
+        if (m.getClient() === old) {
+          throw refused()
+        }
+        return {}
+      }
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(m.getState()).toBe('healthy')
+      expect(errors()).toEqual([])
+    })
+  })
+
   describe('state-change listeners', () => {
     it('onStateChange fires on transitions and not on no-op transitions', async () => {
       const m = new ConnectivityManager(makeLog(), fakeCredentials)

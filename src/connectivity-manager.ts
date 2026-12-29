@@ -82,6 +82,12 @@ const PROBE_TIMEOUT_MS = 8_000
  */
 const OFFLINE_HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000
 
+/**
+ * How many logins in a row August may refuse before it is not just an expired
+ * session. Each of them was with a new client, so with a new login.
+ */
+const MAX_REFUSED_LOGINS = 3
+
 type ErrorKind = 'network' | 'auth' | 'transient'
 
 interface ExecuteOptions {
@@ -114,6 +120,7 @@ export class ConnectivityManager {
   // having to trace per-probe details.
   private offlineSinceMs?: number
   private probeAttempts = 0
+  private refusedLogins = 0
   private lastFailureMessage?: string
 
   constructor(
@@ -161,7 +168,8 @@ export class ConnectivityManager {
       }
       return undefined
     }
-    if (!this.client) {
+    const { client } = this
+    if (!client) {
       if (opts.throwOnOffline) {
         throw new OfflineError(label)
       }
@@ -169,12 +177,12 @@ export class ConnectivityManager {
     }
 
     try {
-      const result = await fn(this.client)
+      const result = await fn(client)
       this.reportSuccess()
       return result
     } catch (e) {
       const kind = this.classify(e)
-      this.reportFailure(label, kind)
+      this.reportFailure(label, kind, client)
       if (kind === 'transient') {
         // Not a connectivity issue — let the caller see the real error.
         throw e
@@ -244,13 +252,44 @@ export class ConnectivityManager {
       this.transitionTo('healthy')
     }
     this.backoffIndex = 0
+    this.refusedLogins = 0
   }
 
-  private reportFailure(label: string, kind: ErrorKind): void {
+  /**
+   * Counts a refused login, once per client: calls that were on their way with
+   * the same client are refused for the same reason.
+   *
+   * @returns whether that was the last one that can be an expired session. From
+   * here on only the probes try again, with the longest wait.
+   */
+  private countRefusedLogin(client: August): boolean {
+    if (client !== this.client || this.rebuildInFlight) {
+      return false
+    }
+    this.refusedLogins++
+    if (this.refusedLogins < MAX_REFUSED_LOGINS) {
+      return false
+    }
+    this.backoffIndex = BACKOFF_SCHEDULE_MS.length - 1
+    if (this.refusedLogins === MAX_REFUSED_LOGINS) {
+      this.log.error(`August refused the login ${MAX_REFUSED_LOGINS} times in a row, so the locks cannot be used now. `
+        + 'Check the email or phone number and the password in the plugin settings, and restart Homebridge.')
+    }
+    return true
+  }
+
+  private reportFailure(label: string, kind: ErrorKind, client: August): void {
     if (kind === 'auth') {
-      // Session expired. Rebuild the client; do not change connectivity state.
+      const isRefused = this.countRefusedLogin(client)
+      // Session expired. Rebuild the client; do not change connectivity state,
+      // unless a new session did not help either.
       this.log.info(`Connectivity: auth expiry on "${label}" — rebuilding client`)
       void this.rebuildClient('auth expiry')
+      if (isRefused) {
+        this.lastFailureMessage = 'auth: August refused the login'
+        this.transitionTo('offline')
+        this.scheduleProbe()
+      }
       return
     }
     if (kind === 'transient') {
@@ -332,13 +371,24 @@ export class ConnectivityManager {
       this.log.info(`Connectivity: probe attempt #${this.probeAttempts} succeeded`)
       this.transitionTo('healthy')
       this.backoffIndex = 0
+      this.refusedLogins = 0
     } catch (e: any) {
-      this.lastFailureMessage = `${this.classify(e)}: ${e?.message ?? e}`
+      const kind = this.classify(e)
+      this.lastFailureMessage = `${kind}: ${e?.message ?? e}`
       if (this.state !== 'offline') {
         this.log.warn('Connectivity: probe failed — entering offline state')
         this.transitionTo('offline')
       }
       this.backoffIndex = Math.min(this.backoffIndex + 1, BACKOFF_SCHEDULE_MS.length - 1)
+      if (kind === 'auth' && client === this.client) {
+        this.countRefusedLogin(client)
+        // The client keeps its session, so without a new client no probe works again
+        try {
+          await this.rebuildClient('auth expiry')
+        } catch (e: any) {
+          this.log.warn(`Connectivity: could not rebuild the client: ${e?.message ?? e}`)
+        }
+      }
       this.scheduleProbe()
     }
   }
