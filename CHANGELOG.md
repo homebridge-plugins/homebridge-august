@@ -3,6 +3,7 @@
 ### Changed
 
 - fix: tell homekit when a lock or unlock failed, and go back to the real state
+- fix: read the state of a lock at startup, not only when the lock moves
 
 ## v3.5.5 (2026-12-29)
 

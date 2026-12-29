@@ -894,4 +894,63 @@ describe('augustMatterPlatform', () => {
       )
     })
   })
+
+  describe('fetchAndUpdateMatterLockState (status text of the details)', () => {
+    const device = { lockId: 'lock-1', LockName: 'Front Door' } as any
+    let status: string
+
+    beforeEach(() => {
+      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
+      platform.augustConfig = {
+        // What august-yale does: the text of the status as separate flags
+        addSimpleProps: (x: any) => {
+          x.state = {
+            locked: x.status === 'locked',
+            unlocked: x.status === 'unlocked',
+          }
+        },
+      } as any
+      const client = {
+        details: async () => ({
+          LockStatus: { status },
+        }),
+      }
+      ;(platform as any).connectivity = {
+        execute: async (_label: string, fn: (c: any) => Promise<any>) => fn(client),
+      }
+    })
+
+    const poll = () => platform.fetchAndUpdateMatterLockState(device, 'uuid-1', mockMatterApi)
+
+    it('is read once, when no event has come yet', async () => {
+      status = 'unknown'
+      await poll()
+      expect(mockMatterApi.updateAccessoryState).not.toHaveBeenCalled()
+
+      status = 'unlocked'
+      await poll()
+      await poll()
+      expect(mockMatterApi.updateAccessoryState.mock.calls).toEqual([
+        [
+          'uuid-1',
+          'doorLock',
+          { lockState: 2 },
+        ],
+      ])
+    })
+
+    it('does not replace the state of a lock event', async () => {
+      platform.augustCredentials = vi.fn()
+      await (platform as any).subscribeAugustMatter(device, 'uuid-1', mockMatterApi)
+      const onEvent = vi.mocked(August.subscribe).mock.lastCall![2] as any
+      await onEvent({
+        state: { locked: false, unlocked: true },
+      })
+      mockMatterApi.updateAccessoryState.mockClear()
+
+      status = 'locked'
+      await poll()
+      expect(mockMatterApi.updateAccessoryState).not.toHaveBeenCalled()
+    })
+  })
 })

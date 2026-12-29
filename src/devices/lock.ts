@@ -69,6 +69,9 @@ export class LockMechanism extends deviceBase {
   // state then show as No Response in HomeKit, because August only has the
   // last state the bridge sent and it may be long out of date.
   bridgeOffline = false
+  // Whether the lock state is up to date: read from August, and kept so by the
+  // lock events since. Until then the next poll reads it.
+  private stateRead = false
 
   // PubNub subscription cleanup function. Captured from August.subscribe()
   // so the subscription can be properly torn down (both when the lock is
@@ -331,6 +334,9 @@ export class LockMechanism extends deviceBase {
         await this.setBridgeOffline(false, 'lock event received')
         // Lock Mechanism
         this.platform.augustConfig?.addSimpleProps(this.lockEvent)
+        if (this.lockEvent.state.locked || this.lockEvent.state.unlocked) {
+          this.stateRead = true
+        }
         if (this.LockMechanism && (this.lockEvent.state.unlocking || this.lockEvent.state.locking)) {
           await this.debugLog(`is  ${this.lockEvent.state.unlocking
             ? 'Unlocking'
@@ -424,6 +430,13 @@ export class LockMechanism extends deviceBase {
     const bridgeStatus = lockDetails.Bridge?.status?.current
     if (bridgeStatus === 'offline' || bridgeStatus === 'online') {
       await this.setBridgeOffline(bridgeStatus === 'offline', `August reports the bridge ${bridgeStatus}`)
+    }
+    // The details have the state only as a text. An event is newer than a poll
+    // that was already on its way, so the text is only used without one.
+    if (!this.stateRead && this.lockStatus && !this.lockStatus.state) {
+      this.platform.augustConfig?.addSimpleProps(this.lockStatus)
+      const state = this.lockStatus.state as lockStatus['state'] | undefined
+      this.stateRead = Boolean(state?.locked || state?.unlocked)
     }
     await this.parseStatus()
     await this.updateHomeKitCharacteristics()
@@ -622,6 +635,7 @@ export class LockMechanism extends deviceBase {
     this.LockMechanism.LockCurrentState = result.state.locked
       ? this.hap.Characteristic.LockCurrentState.SECURED
       : this.hap.Characteristic.LockCurrentState.UNSECURED
+    this.stateRead = true
     await this.debugLog(`LockCurrentState from operation result: ${this.LockMechanism.LockCurrentState}`)
     return true
   }

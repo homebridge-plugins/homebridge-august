@@ -30,6 +30,11 @@ class PluginAccessory extends Accessory {
   context: Record<string, any> = {}
 }
 
+/** What august-yale does: the text of the status as separate flags. */
+function addSimpleProps(status: any) {
+  status.state = { locked: status.status === 'locked', unlocked: status.status === 'unlocked' }
+}
+
 /** A promise that the test settles itself. */
 function answerLater() {
   let resolve!: (value: unknown) => void
@@ -41,10 +46,13 @@ function answerLater() {
   return { promise, resolve, reject }
 }
 
-function setUpLock(context: Record<string, any> = {}) {
+/** Give `details` for a lock that is polled, the first time at once. */
+function setUpLock(context: Record<string, any> = {}, details?: () => Promise<unknown>) {
   const client = {
     lock: vi.fn<() => Promise<unknown>>(async () => locked),
     unlock: vi.fn<() => Promise<unknown>>(async () => unlocked),
+    details: vi.fn(details),
+    addSimpleProps,
   }
   const accessory = new PluginAccessory('Front Door', hap.uuid.generate('LOCK1'))
   accessory.context = context
@@ -60,7 +68,10 @@ function setUpLock(context: Record<string, any> = {}) {
     log,
     config: {},
     platformLogging: 'standard',
-    platformRefreshRate: 0,
+    platformRefreshRate: details
+      ? 30
+      : 0,
+    augustConfig: client,
     augustCredentials: vi.fn(async () => {}),
     connectivity: {
       execute: vi.fn(async (_label: string, fn: (c: typeof client) => Promise<unknown>) => fn(client)),
@@ -202,5 +213,41 @@ describe('a homekit lock or unlock', () => {
     expect(await Promise.all(results)).toEqual(['ok', 'ok'])
     expect(client.lock).toHaveBeenCalledTimes(1)
     expect(client.unlock).not.toHaveBeenCalled()
+  })
+})
+
+describe('the lock state in the details from august', () => {
+  const details = (status: string) => ({
+    battery: 0.5,
+    LockStatus: { status },
+  })
+
+  it('is read at startup, when the lock moved while homebridge was off', async () => {
+    const { current, target } = setUpLock(lockedBefore(), async () => details('unlocked'))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(await current.handleGetRequest()).toBe(UNSECURED)
+    expect(await target.handleGetRequest()).toBe(UNSECURED)
+  })
+
+  it('does not replace a newer lock event', async () => {
+    const august = answerLater()
+    const { current, lock } = setUpLock(lockedBefore(), () => august.promise)
+    lock.lockEvent = unlocked
+    await lock.parseEventStatus()
+    august.resolve(details('locked'))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(await current.handleGetRequest()).toBe(UNSECURED)
+  })
+
+  it('changes nothing when august does not know it, and is read by a later poll', async () => {
+    const { client, current, lock } = setUpLock(lockedBefore(), async () => details('unknown'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await current.handleGetRequest()).toBe(SECURED)
+
+    client.details.mockResolvedValue(details('unlocked'))
+    await lock.refreshStatus()
+    expect(await current.handleGetRequest()).toBe(UNSECURED)
   })
 })

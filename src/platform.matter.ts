@@ -62,6 +62,10 @@ export class AugustMatterPlatform extends AugustPlatform {
   // the polling timer keeps firing forever even after the accessory is gone.
   private readonly matterPollingSubscriptions: Map<string, Subscription> = new Map()
 
+  // Locks (accessory UUIDs) with an up to date lock state: read from August, and
+  // kept so by the lock events since. For the others the next poll reads it.
+  private readonly matterStateRead: Set<string> = new Set()
+
   /**
    * Called when homebridge restores cached HAP accessories from disk at startup.
    * HAP accessories are staged here and removed only after Matter registration
@@ -279,6 +283,7 @@ export class AugustMatterPlatform extends AugustPlatform {
    * problem here must not report the command as failed.
    */
   private async pushCommandedState(uuid: string, matterApi: MatterAPI, lockState: number): Promise<void> {
+    this.matterStateRead.add(uuid)
     try {
       await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
     } catch (e: any) {
@@ -312,6 +317,9 @@ export class AugustMatterPlatform extends AugustPlatform {
         const unsubscribe = await August.subscribe(normalizedCredentials, device.lockId, async (augustEvent: lockEvent) => {
           await this.debugLog(`Matter AugustEvent: ${toLogText(augustEvent)}`)
           if (augustEvent.state) {
+            if (augustEvent.state.locked || augustEvent.state.unlocked) {
+              this.matterStateRead.add(uuid)
+            }
             const lockState = this.mapLockState(augustEvent.state, matterApi)
             try {
               await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
@@ -400,10 +408,21 @@ export class AugustMatterPlatform extends AugustPlatform {
       await this.debugLog(`Matter: Poll updated battery to ${Math.round(pct * 100)}% for ${device.LockName}`)
     }
 
-    if (!details?.LockStatus?.state) {
+    // The details have the state only as a text. An event is newer than a poll
+    // that was already on its way, so the text is only used without one. A text
+    // like 'unknown' says nothing, and leaves the state as it is.
+    const status = details.LockStatus
+    if (status && !status.state && !this.matterStateRead.has(uuid)) {
+      this.augustConfig?.addSimpleProps(status)
+      if (!status.state?.locked && !status.state?.unlocked) {
+        return
+      }
+      this.matterStateRead.add(uuid)
+    }
+    if (!status?.state) {
       return
     }
-    const lockState = this.mapLockState(details.LockStatus.state, matterApi)
+    const lockState = this.mapLockState(status.state, matterApi)
     await matterApi.updateAccessoryState(uuid, 'doorLock', { lockState })
     await this.debugLog(`Matter: Poll updated lockState to ${lockState} for ${device.LockName}`)
   }
@@ -479,6 +498,8 @@ export class AugustMatterPlatform extends AugustPlatform {
       } catch { /* best-effort */ }
       this.matterPubNubUnsubscribes.delete(uuid)
     }
+
+    this.matterStateRead.delete(uuid)
 
     // Registered Matter accessory
     const staleAccessory = this.matterAccessories.get(uuid)
