@@ -4,7 +4,8 @@
  */
 
 export type LockPosition = 'locked' | 'unlocked' | 'moving' | 'unknown'
-export type DoorPosition = 'open' | 'closed' | 'unknown'
+/** 'none' is a lock on which DoorSense, the door sensor of August, is not set up. */
+export type DoorPosition = 'open' | 'closed' | 'unknown' | 'none'
 
 /** The part of an answer or event that is about the state, with the flags that august-yale adds to it. */
 interface StateText {
@@ -44,9 +45,13 @@ export function lockPosition(from: StateText | undefined): LockPosition | undefi
 }
 
 /**
- * @returns The position of the door, or undefined when August says nothing about
- * it. A lock on which DoorSense is not set up has the text 'init'.
+ * What August says when DoorSense is not set up. The library yalexs of Home
+ * Assistant reads these the same way. It also does so for an empty or missing
+ * text, but August leaves the text out for a lock that it cannot reach as well.
  */
+const NO_DOORSENSE_TEXTS = ['init', 'kAugDoorState_Init']
+
+/** @returns The position of the door, or undefined when August says nothing about it. */
 export function doorPosition(from: StateText | undefined): DoorPosition | undefined {
   const { doorState, state } = from ?? {}
   if (state?.open || doorState === 'open') {
@@ -54,6 +59,9 @@ export function doorPosition(from: StateText | undefined): DoorPosition | undefi
   }
   if (state?.closed || doorState === 'closed') {
     return 'closed'
+  }
+  if (doorState && NO_DOORSENSE_TEXTS.includes(doorState)) {
+    return 'none'
   }
   return doorState ? 'unknown' : undefined
 }

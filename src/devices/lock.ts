@@ -148,9 +148,9 @@ export class LockMechanism extends deviceBase {
       }
     } else if (accessory.getService(this.hap.Service.ContactSensor) || device.external) {
       // Any other lock gets it once August tells about the door, as a lock can be
-      // without DoorSense. A sensor that is there stays, even when August says
-      // nothing: removing it breaks automations. Homebridge does not save an
-      // external lock, so for that one it cannot be seen if there was a sensor.
+      // without DoorSense. A sensor that is there stays until August says that
+      // DoorSense is not set up: removing it breaks automations. Homebridge does not
+      // save an external lock, so for that one it cannot be seen if there was a sensor.
       this.ContactSensor = this.setUpContactSensor()
     }
 
@@ -262,8 +262,20 @@ export class LockMechanism extends deviceBase {
     return sensor
   }
 
+  /** Take the door sensor away. The next open or closed adds it again, see setDoorPosition(). */
+  private async removeContactSensor(): Promise<void> {
+    if (!this.ContactSensor) {
+      return
+    }
+    this.accessory.removeService(this.ContactSensor.Service)
+    this.accessory.context.ContactSensor = {}
+    this.ContactSensor = undefined
+    await this.infoLog('August says that DoorSense is not set up for this lock, so its door sensor is removed from HomeKit.'
+      + ' It comes back by itself once DoorSense is set up.')
+  }
+
   /** Take over what August says about the door. The first time, this adds the sensor. */
-  private setDoorPosition(position: DoorPosition): void {
+  private setDoorPosition(position: Exclude<DoorPosition, 'none'>): void {
     if (this.device.lock?.hide_contactsensor) {
       return
     }
@@ -331,8 +343,18 @@ export class LockMechanism extends deviceBase {
         // known about it, unless August does not know the lock either.
         const door = doorPosition(this.lockStatus)
         const isDoorNews = isNews(at, this.doorStateAt)
-        if (lost || (isDoorNews && (door || lock === 'unknown')) || this.doorStateAt === 0) {
-          this.setDoorPosition(door ?? 'unknown')
+        if (door === 'none' && lock !== 'unknown') {
+          // Only this clear answer removes the sensor, unless it is older than what is
+          // known. The time can stay the same, as it is also the one of the lock.
+          if (isDoorNews || at === this.doorStateAt || this.ContactSensor?.ContactSensorState === undefined) {
+            await this.removeContactSensor()
+            // So that any later news adds it again
+            this.doorStateAt = 0
+          }
+        } else if (lost || (isDoorNews && (door || lock === 'unknown')) || this.doorStateAt === 0) {
+          this.setDoorPosition(door === 'open' || door === 'closed'
+            ? door
+            : 'unknown')
           this.doorStateAt = (door && at) || 0
           await this.debugLog(`ContactSensorState: ${this.ContactSensor?.ContactSensorState}`)
           await this.giveDoorHint()
@@ -401,8 +423,11 @@ export class LockMechanism extends deviceBase {
           await this.debugLog(`LockTargetState: ${this.LockMechanism?.LockTargetState}`)
         }
         // Contact Sensor. An event that says nothing about the door changes nothing.
+        // One that DoorSense is not set up leaves it to the next poll to say so.
         if (door) {
-          this.setDoorPosition(door)
+          this.setDoorPosition(door === 'none'
+            ? 'unknown'
+            : door)
           this.doorStateAt = at
           await this.debugLog(`ContactSensorState: ${this.ContactSensor?.ContactSensorState}`)
         }
@@ -412,12 +437,12 @@ export class LockMechanism extends deviceBase {
     }
   }
 
-  /** Tells once why there is no door state, as a lock without DoorSense never gets one. */
+  /** Tells once why there is no door state. */
   private async giveDoorHint(): Promise<void> {
     if (this.ContactSensor && this.ContactSensor.ContactSensorState === undefined && !this.doorHintGiven) {
       this.doorHintGiven = true
-      await this.infoLog('August does not say if the door is open or closed, so the door sensor shows No Response.'
-        + ' If this lock has no door sensor, turn on "Hide Lock\'s Contact Sensor" for it in the plugin settings.')
+      await this.infoLog('August does not say if the door is open or closed, so the door sensor shows No Response until it does.'
+        + ' If this lock has no DoorSense, you can hide the sensor: turn on "Hide Lock\'s Contact Sensor" for it in the plugin settings.')
     }
   }
 
