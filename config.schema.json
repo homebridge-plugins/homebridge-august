@@ -465,7 +465,7 @@
           "disableMatter": {
             "title": "Disable Matter",
             "type": "boolean",
-            "description": "If true, Matter support will be disabled and the plugin will use the legacy HAP protocol instead, even when Homebridge Matter is available.",
+            "description": "Keeps your locks as HomeKit (HAP) locks, also when Matter is on for the bridge of this plugin. Without this, turning Matter on replaces each HomeKit lock with a Matter lock at the next restart, even when the Matter bridge is not paired yet: the HomeKit lock is removed from the Home app, and its room and automations are lost.",
             "default": false
           }
         },

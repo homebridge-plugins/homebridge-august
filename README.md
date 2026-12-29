@@ -41,7 +41,8 @@ Homebridge plugin to integrate August and Yale locks into HomeKit
 
 - **Matter** support is available when running Homebridge v2.0+ with Matter enabled:
   - The plugin uses Matter by default when Matter is available and enabled in Homebridge, and falls back to HAP otherwise.
-  - Set `options.disableMatter: true` to always use HAP.
+  - **When you turn Matter on for the bridge of this plugin, the Matter lock replaces the HomeKit lock at the next restart**, even when you have not paired the Matter bridge yet. The HomeKit lock is removed from the Home app, and its room and automations are lost.
+  - To keep the HomeKit lock, turn on **Disable Matter** in the plugin settings (`options.disableMatter: true`) before you turn Matter on. The plugin then always uses HAP.
   - In Matter mode the door open/closed sensor is not shown. Use HAP if you need it.
 
 ### Supported Devices

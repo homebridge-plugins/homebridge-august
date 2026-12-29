@@ -6,6 +6,7 @@
 - fix: read the state of a lock at startup, not only when the lock moves
 - fix: show no response in homekit while august cannot be reached, and a new lock as unknown
 - fix(matter): show the lock as not reachable while august cannot be reached
+- docs: say that turning matter on replaces the homekit lock, and how to prevent it
 
 ## v3.5.5 (2026-12-29)
 
