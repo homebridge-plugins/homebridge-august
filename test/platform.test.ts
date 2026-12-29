@@ -669,5 +669,46 @@ describe('augustPlatform', () => {
       expect(savedConfig.platforms[0].credentials).toBeDefined()
       expect(savedConfig.platforms[0].credentials.installId).toBeDefined()
     })
+
+    it.each([
+      ['asks for a code', undefined, undefined],
+      ['uses a code that is right', '123456', true],
+      ['uses a code that is wrong', '123456', false],
+    ])('should keep the sign-in values out of the log when it %s', async (_name, validateCode, isValid) => {
+      const August = await import('august-yale')
+      August.default.validate = vi.fn().mockResolvedValue(isValid)
+      August.default.details = vi.fn().mockResolvedValue([])
+      const credentials = {
+        ...mockConfig.credentials,
+        augustId: '+15555550100',
+        installId: 'install-1',
+        isValidated: false,
+        validateCode,
+      }
+      const config = {
+        ...mockConfig,
+        credentials,
+        options: { logging: 'debug' },
+      } as any
+      vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
+        platforms: [config],
+      }))
+      platform = new AugustPlatform(mockLog, config, mockApi)
+
+      await platform.validated()
+
+      const said = [
+        mockLog.info,
+        mockLog.warn,
+        mockLog.error,
+        mockLog.debug,
+      ]
+        .flatMap(x => vi.mocked(x).mock.calls)
+        .join('\n')
+      expect(said).toContain(validateCode ? 'validateCode: ' : 'installId: ')
+      for (const value of ['5555550100', 'install-1', '123456']) {
+        expect(said).not.toContain(value)
+      }
+    })
   })
 })

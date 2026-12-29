@@ -11,6 +11,7 @@
 - fix: use a newer state from august after a lock event, and never show an unknown lock as locked
 - fix(matter): show a lock that august does not know as not fully locked, or not reachable
 - fix(matter): report a lock or unlock as done only when august says that the lock got there
+- fix: keep the phone number, verification code and install id out of the debug log
 
 ## v3.5.6 (2026-12-29)
 

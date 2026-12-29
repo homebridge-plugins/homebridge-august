@@ -15,7 +15,10 @@
  * lock. August also sends the offline keys of the lock, its HomeKit code, the
  * channel of its live events, and the names and phone numbers of its users.
  */
-const SENSITIVE_KEY_PATTERN = /password|secret|token|credential|api[-_]?key|blid|auth|cookie|session|private|offlineKeys|setupPayload|pubsubChannel|^users$|callingUser|identifiers|phone/i
+const SENSITIVE_KEY_PATTERN = /password|secret|token|credential|api[-_]?key|blid|auth|cookie|session|private|offlineKeys|setupPayload|pubsubChannel|^users$|callingUser|identifiers|phone|^validateCode$|^installId$/i
+
+/** The account name: an email, which is masked in part as below, or a phone number. */
+const ACCOUNT_KEY_PATTERN = /^augustId$/i
 
 /**
  * Matches an email-shaped VALUE rather than a key name. Account identifiers are
@@ -55,7 +58,8 @@ export function redactConfig(value: unknown): unknown {
   const output: Record<string, unknown> = {}
 
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_KEY_PATTERN.test(key)) {
+    const isAccount = ACCOUNT_KEY_PATTERN.test(key) && !(typeof entry === 'string' && EMAIL_VALUE_PATTERN.test(entry))
+    if (isAccount || SENSITIVE_KEY_PATTERN.test(key)) {
       if (entry === undefined || entry === null) {
         output[key] = entry
       } else if (typeof entry === 'string' && entry.length === 0) {

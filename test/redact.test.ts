@@ -35,6 +35,25 @@ describe('redactConfig', () => {
     expect(out.user).toBe('a*****@b.co')
   })
 
+  it('masks the codes of the sign-in, and a phone number as the account', () => {
+    const out = redactConfig({
+      augustId: '+15555550100',
+      validateCode: '123456',
+      installId: 'install-1',
+      countryCode: 'US',
+      isValidated: false,
+    })
+    expect(out).toEqual({
+      augustId: '<redacted>',
+      validateCode: '<redacted>',
+      installId: '<redacted>',
+      countryCode: 'US',
+      isValidated: false,
+    })
+    // Not filled in stays visible
+    expect(redactConfig({ augustId: '', validateCode: '' })).toEqual({ augustId: '<empty>', validateCode: '<empty>' })
+  })
+
   it('redacts the roomba blid and nested device credentials', () => {
     const out = redactConfig({
       devices: [

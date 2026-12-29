@@ -285,7 +285,9 @@ export class AugustPlatform implements DynamicPlatformPlugin {
       }
 
       await this.debugWarnLog(`isValidated: ${pluginConfig.credentials.isValidated}`)
-      await this.debugWarnLog(`validateCode: ${pluginConfig.credentials.validateCode}`)
+      await this.debugWarnLog(`validateCode: ${pluginConfig.credentials.validateCode
+        ? 'kept'
+        : 'removed'}`)
 
       // save the config, ensuring we maintain pretty json
       writeFileSync(this.api.user.configPath(), JSON.stringify(currentConfig, null, 4))
@@ -303,7 +305,9 @@ export class AugustPlatform implements DynamicPlatformPlugin {
       // Clear the cache since credentials have been updated
       this.clearNormalizedCredentialsCache()
 
-      await this.debugWarnLog(`installId: ${pluginConfig.credentials.installId}`)
+      await this.debugWarnLog(`installId: ${pluginConfig.credentials.installId
+        ? 'set'
+        : 'not set'}`)
       // save the config, ensuring we maintain pretty json
       writeFileSync(this.api.user.configPath(), JSON.stringify(currentConfig, null, 4))
 
