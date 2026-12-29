@@ -216,6 +216,9 @@ export const MAX_TIMER_MS = 2147483647
 /** The longest wait after August refused polls. Each refusal in a row doubles the wait, up to this. */
 export const MAX_REFUSED_WAIT_MS = 600_000
 
+/** How long August must keep saying that DoorSense is not set up, before the door sensor is removed. */
+export const NO_DOORSENSE_WAIT_MS = 3_600_000
+
 /**
  * Keep a computed delay inside the range a Node timer can represent.
  *

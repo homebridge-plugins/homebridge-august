@@ -41,7 +41,8 @@ Homebridge plugin to integrate August and Yale locks into HomeKit
 
 - The **door open/closed sensor** in HomeKit needs August's DoorSense:
   - The sensor is added when August tells the plugin that the door is open or closed.
-  - When August says that DoorSense is not set up for the lock, the sensor is removed. It comes back by itself once you set up DoorSense.
+  - When August says that DoorSense is not set up for the lock, the sensor shows No Response. When August keeps saying so for at least an hour, the sensor is removed.
+  - **When the sensor is removed, its automations are lost.** The sensor comes back by itself once you set up DoorSense, but as a new one: you have to set its automations again.
   - When August does not say anything about the door, a sensor that is there stays, and shows No Response.
   - To never show the sensor, turn on **Hide Lock's Contact Sensor** for the lock in the plugin settings.
 - **Matter** support is available when running Homebridge v2.0+ with Matter enabled:

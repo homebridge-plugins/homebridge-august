@@ -536,6 +536,7 @@ export class AugustPlatform implements DynamicPlatformPlugin {
             )
             this.refusedPolls.delete(lockId)
           } catch (e: any) {
+            lock.refreshFailed()
             const count = (this.refusedPolls.get(lockId)?.count ?? 0) + 1
             const refreshMs = lockRefreshRate * 1000
             const wait = Math.min(refreshMs * 2 ** count, Math.max(refreshMs, MAX_REFUSED_WAIT_MS))
@@ -547,11 +548,13 @@ export class AugustPlatform implements DynamicPlatformPlugin {
             // execute() returned undefined because the call failed (or
             // the manager went offline between iterations). The state
             // machine has the situation; don't keep iterating.
+            lock.refreshFailed()
             break
           }
           try {
             await lock.applyRefresh(details as any)
           } catch (e: any) {
+            lock.refreshFailed()
             await this.errorLog(`Could not use the answer of August for ${lockName}: ${e?.message ?? e}`)
           }
         }

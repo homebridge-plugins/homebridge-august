@@ -14,6 +14,7 @@ import { debounceTime, tap } from 'rxjs/operators'
 
 import { doorPosition, eventTime, isNews, lockPosition, statusTime } from '../lock-state.js'
 import { toLogText } from '../redact.js'
+import { NO_DOORSENSE_WAIT_MS } from '../settings.js'
 import { deviceBase } from './device.js'
 
 /** How long setLockTargetState() waits for August before answering HomeKit. */
@@ -56,6 +57,7 @@ export class LockMechanism extends deviceBase {
   }
 
   private doorHintGiven = false
+  private noDoorSenseHintGiven = false
 
   // Lock Mechanism
   lockEvent!: lockEvent
@@ -78,6 +80,9 @@ export class LockMechanism extends deviceBase {
   // August. 0 when nothing is known, and then any poll will do.
   private lockStateAt = 0
   private doorStateAt = 0
+  // Since when every answer says that DoorSense is not set up, by performance.now():
+  // the clock can jump, for example on a Raspberry Pi that has just started.
+  private noDoorSenseSince?: number
 
   // PubNub subscription cleanup function. Captured from August.subscribe()
   // so the subscription can be properly torn down (both when the lock is
@@ -262,6 +267,22 @@ export class LockMechanism extends deviceBase {
     return sensor
   }
 
+  /**
+   * Keep track of how long August says that DoorSense is not set up. It can say so
+   * for a short time only, and a removed sensor loses its automations. So anything
+   * else, also an answer that failed, starts the count again.
+   */
+  private countNoDoorSense(saidSo: boolean): void {
+    this.noDoorSenseSince = saidSo
+      ? this.noDoorSenseSince ?? performance.now()
+      : undefined
+  }
+
+  /** Called when August did not answer a request for the state of this lock. */
+  refreshFailed(): void {
+    this.countNoDoorSense(false)
+  }
+
   /** Take the door sensor away. The next open or closed adds it again, see setDoorPosition(). */
   private async removeContactSensor(): Promise<void> {
     if (!this.ContactSensor) {
@@ -270,7 +291,7 @@ export class LockMechanism extends deviceBase {
     this.accessory.removeService(this.ContactSensor.Service)
     this.accessory.context.ContactSensor = {}
     this.ContactSensor = undefined
-    await this.infoLog('August says that DoorSense is not set up for this lock, so its door sensor is removed from HomeKit.'
+    await this.infoLog('August has said for an hour that DoorSense is not set up for this lock, so its door sensor is removed from HomeKit.'
       + ' It comes back by itself once DoorSense is set up.')
   }
 
@@ -310,6 +331,7 @@ export class LockMechanism extends deviceBase {
     this.setDoorPosition('unknown')
     this.lockStateAt = 0
     this.doorStateAt = 0
+    this.countNoDoorSense(false)
   }
 
   /**
@@ -327,6 +349,12 @@ export class LockMechanism extends deviceBase {
         const lock = lockPosition(this.lockStatus) ?? 'unknown'
         // August gives no time with the state of a lock that it cannot reach
         const lost = lock === 'unknown' && Number.isNaN(at)
+        const door = doorPosition(this.lockStatus)
+        // Not when it is older than what is known. The time can stay the same, as it
+        // is also the one of the lock.
+        const isNoDoorSense = door === 'none' && lock !== 'unknown' && (isNews(at, this.doorStateAt)
+          || at === this.doorStateAt || this.ContactSensor?.ContactSensorState === undefined)
+        this.countNoDoorSense(isNoDoorSense)
         // Lock Mechanism
         if (lost || isNews(at, this.lockStateAt)) {
           if (lock === 'moving') {
@@ -341,15 +369,18 @@ export class LockMechanism extends deviceBase {
         }
         // Contact Sensor. An answer without the door does not change what is
         // known about it, unless August does not know the lock either.
-        const door = doorPosition(this.lockStatus)
         const isDoorNews = isNews(at, this.doorStateAt)
         if (door === 'none' && lock !== 'unknown') {
-          // Only this clear answer removes the sensor, unless it is older than what is
-          // known. The time can stay the same, as it is also the one of the lock.
-          if (isDoorNews || at === this.doorStateAt || this.ContactSensor?.ContactSensorState === undefined) {
-            await this.removeContactSensor()
-            // So that any later news adds it again
+          // An event can have come in since the count above, and started it again
+          if (isNoDoorSense && this.noDoorSenseSince !== undefined) {
+            this.setDoorPosition('unknown')
+            // So that any later news is taken over
             this.doorStateAt = 0
+            if (performance.now() - this.noDoorSenseSince >= NO_DOORSENSE_WAIT_MS) {
+              await this.removeContactSensor()
+            } else {
+              await this.giveNoDoorSenseHint()
+            }
           }
         } else if (lost || (isDoorNews && (door || lock === 'unknown')) || this.doorStateAt === 0) {
           this.setDoorPosition(door === 'open' || door === 'closed'
@@ -360,8 +391,11 @@ export class LockMechanism extends deviceBase {
           await this.giveDoorHint()
         }
       } else {
+        this.countNoDoorSense(false)
         await this.debugWarnLog(`lockStatus state: ${toLogText(this.lockStatus)}`)
       }
+    } else {
+      this.countNoDoorSense(false)
     }
     if (this.lockDetails) {
       // BatteryLevel
@@ -399,6 +433,9 @@ export class LockMechanism extends deviceBase {
         this.platform.augustConfig?.addSimpleProps(this.lockEvent)
         const lock = lockPosition(this.lockEvent)
         const door = doorPosition(this.lockEvent)
+        if (door && door !== 'none') {
+          this.countNoDoorSense(false)
+        }
         // Only the bridge can have sent news about the lock or the door, so it is
         // back online. Another event can be about the bridge going offline.
         if (lock || door) {
@@ -434,6 +471,15 @@ export class LockMechanism extends deviceBase {
       } else {
         await this.debugWarnLog(`lovckEvent state: ${toLogText(this.lockStatus)}`)
       }
+    }
+  }
+
+  /** Tells once that the door sensor will go away. */
+  private async giveNoDoorSenseHint(): Promise<void> {
+    if (this.ContactSensor && !this.noDoorSenseHintGiven) {
+      this.noDoorSenseHintGiven = true
+      await this.infoLog('August says that DoorSense is not set up for this lock, so the door sensor shows No Response.'
+        + ' If August keeps saying so for an hour, the sensor is removed from HomeKit, and its automations are lost.')
     }
   }
 
@@ -485,10 +531,14 @@ export class LockMechanism extends deviceBase {
     const lockDetails = await this.platform.connectivity.execute(
       `refreshStatus ${this.accessory.displayName}`,
       client => client.details(this.device.lockId),
-    )
+    ).catch((e: unknown) => {
+      this.refreshFailed()
+      throw e
+    })
     if (lockDetails === undefined) {
       // Either offline, or the call failed. ConnectivityManager has the
-      // state machine; nothing to do here.
+      // state machine.
+      this.refreshFailed()
       return
     }
     await this.applyRefresh(lockDetails as unknown as lockDetails)
@@ -722,6 +772,10 @@ export class LockMechanism extends deviceBase {
    * is ignored and the PubNub event updates the state as before.
    */
   async applyOperationResult(result: Parameters<typeof lockPosition>[0]): Promise<boolean> {
+    const door = doorPosition(result)
+    if (door === 'open' || door === 'closed') {
+      this.countNoDoorSense(false)
+    }
     const position = lockPosition(result)
     if (!this.LockMechanism || !position || position === 'moving') {
       await this.debugLog(`Operation result has no settled lock state: ${JSON.stringify(result?.state)}`)

@@ -34,6 +34,9 @@ class PluginAccessory extends Accessory {
 /** What august-yale does: the text of the status as separate flags. */
 function addSimpleProps(status: any) {
   status.state = { locked: status.status === 'locked', unlocked: status.status === 'unlocked' }
+  if (status.status === 'kAugLockState_Locking') {
+    status.state.locking = true
+  }
   if (status.doorState) {
     status.state.open = status.doorState === 'kAugDoorState_Open' || status.doorState === 'open'
     status.state.closed = status.doorState === 'kAugDoorState_Closed' || status.doorState === 'closed'
@@ -614,117 +617,276 @@ describe('the door sensor', () => {
     expect(await door(accessory)).toBe(OPEN)
   })
 
-  it.each(['init', 'kAugDoorState_Init'])('that was there before is removed when august says %s, and comes back with DoorSense', async (doorState) => {
-    const [context, prepare] = saved(CLOSED)
-    const { accessory, client, lock, log } = setUpLock(context, async () => details({ status: 'locked', doorState }), {}, prepare)
-    await vi.advanceTimersByTimeAsync(0)
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe('no sensor')
-    // The lock itself stays, and the log says it once
-    expect(accessory.getService(Service.LockMechanism)).toBeDefined()
-    expect(log.info.mock.calls.filter(x => String(x[1]).includes('DoorSense is not set up'))).toHaveLength(1)
+  describe('when august says that DoorSense is not set up', () => {
+    const MINUTE = 60_000
+    const init = (more: object = {}) => details({ status: 'locked', doorState: 'init', ...more })
 
-    // An answer that says nothing changes nothing
-    client.details.mockResolvedValue(details({ status: 'locked' }))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe('no sensor')
+    /** A lock with a sensor that was there before, and that August is asked about by hand. */
+    async function setUpDoor(first: object = init(), device: object = {}) {
+      const [context, prepare] = saved(CLOSED)
+      const result = setUpLock(context, async () => first, device, prepare)
+      await vi.advanceTimersByTimeAsync(0)
+      const { client, lock } = result
+      return {
+        ...result,
+        /** Ask August every 10 minutes, for so many minutes. */
+        async ask(answer: object | (() => object), minutes: number) {
+          client.details.mockImplementation(async () => typeof answer === 'function'
+            ? answer()
+            : answer)
+          for (let passed = 0; passed < minutes; passed += 10) {
+            await vi.advanceTimersByTimeAsync(10 * MINUTE)
+            await lock.refreshStatus()
+          }
+        },
+      }
+    }
 
-    client.details.mockResolvedValue(details({ status: 'locked', doorState: 'open' }))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe(OPEN)
-  })
+    it.each(['init', 'kAugDoorState_Init'])('for an hour with %s, it is removed, and comes back with DoorSense', async (doorState) => {
+      const { accessory, ask, log } = await setUpDoor(init({ doorState }))
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(init({ doorState }), 50)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(init({ doorState }), 10)
+      expect(await door(accessory)).toBe('no sensor')
+      // The lock itself stays, and the log says each thing once
+      await ask(init({ doorState }), 70)
+      expect(accessory.getService(Service.LockMechanism)).toBeDefined()
+      const logged = log.info.mock.calls.map(x => String(x[1])).filter(x => x.includes('DoorSense is not set up'))
+      expect(logged).toEqual([
+        expect.stringContaining('its automations are lost'),
+        expect.stringContaining('is removed from HomeKit. It comes back'),
+      ])
 
-  it('is removed without polls too, and comes back with an event', async () => {
-    const [context, prepare] = saved(CLOSED)
-    const { accessory, lock } = setUpLock(context, undefined, details({ status: 'locked', doorState: 'init' }), prepare)
-    await vi.advanceTimersByTimeAsync(0)
-    expect(await door(accessory)).toBe('no sensor')
+      // An answer that says nothing changes nothing
+      await ask(details({ status: 'locked' }), 10)
+      expect(await door(accessory)).toBe('no sensor')
+      await ask(details({ status: 'locked', doorState: 'open' }), 10)
+      expect(await door(accessory)).toBe(OPEN)
 
-    lock.lockEvent = { ...locked, doorState: 'closed' }
-    await lock.parseEventStatus()
-    expect(await door(accessory)).toBe(CLOSED)
-  })
-
-  it('stays when an old answer says that DoorSense is not set up, after an event about the door', async () => {
-    const { accessory, client, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed' }))
-    await vi.advanceTimersByTimeAsync(0)
-    const now = Date.now()
-    lock.lockEvent = { ...locked, doorState: 'open' }
-    await lock.parseEventStatus(now)
-    const init = (at: number) => details({
-      status: 'locked',
-      doorState: 'init',
-      dateTime: new Date(at).toISOString(),
+      // And then it takes a full hour again
+      await ask(init({ doorState }), 60)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(init({ doorState }), 10)
+      expect(await door(accessory)).toBe('no sensor')
     })
-    client.details.mockResolvedValue(init(now - 1000))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe(OPEN)
 
-    client.details.mockResolvedValue(init(now + 1000))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe('no sensor')
-  })
-
-  it('is not removed by an event, only by the next answer', async () => {
-    const { accessory, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed' }))
-    await vi.advanceTimersByTimeAsync(0)
-    lock.lockEvent = { ...locked, doorState: 'init' }
-    await lock.parseEventStatus()
-    expect(await door(accessory)).toBe(NO_RESPONSE)
-
-    lock.platform.connectivity.execute.mockResolvedValue(details({ status: 'locked', doorState: 'init' }))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe('no sensor')
-  })
-
-  it('is removed when the time in the answer stays the same, and comes back in the same way', async () => {
-    const dateTime = new Date(Date.now() - 60_000).toISOString()
-    const { accessory, client, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed', dateTime }))
-    await vi.advanceTimersByTimeAsync(0)
-    expect(await door(accessory)).toBe(CLOSED)
-
-    client.details.mockResolvedValue(details({ status: 'locked', doorState: 'init', dateTime }))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe('no sensor')
-
-    client.details.mockResolvedValue(details({ status: 'locked', doorState: 'open', dateTime }))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe(OPEN)
-  })
-
-  it('does not show closed from an old answer after an event that DoorSense is not set up', async () => {
-    const { accessory, client, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed' }))
-    await vi.advanceTimersByTimeAsync(0)
-    const now = Date.now()
-    lock.lockEvent = { ...locked, doorState: 'init' }
-    await lock.parseEventStatus(now)
-    client.details.mockResolvedValue(details({
-      status: 'locked',
-      doorState: 'closed',
-      dateTime: new Date(now - 1000).toISOString(),
-    }))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe(NO_RESPONSE)
-  })
-
-  it('is removed from an external lock too', async () => {
-    const { accessory } = setUpLock({}, undefined, {
-      ...details({ status: 'locked', doorState: 'init' }),
-      external: true,
+    it('stays for the whole hour, to the second', async () => {
+      const { accessory, lock } = await setUpDoor()
+      await vi.advanceTimersByTimeAsync(60 * MINUTE - 1000)
+      await lock.refreshStatus()
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await vi.advanceTimersByTimeAsync(1000)
+      // Not by itself, only with an answer
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await lock.refreshStatus()
+      expect(await door(accessory)).toBe('no sensor')
     })
-    await vi.advanceTimersByTimeAsync(0)
-    expect(await door(accessory)).toBe('no sensor')
-  })
 
-  it('stays away when the user hides it, also after open and closed', async () => {
-    const [context, prepare] = saved(OPEN)
-    const { accessory, client, lock } = setUpLock(context, async () => details({ status: 'locked', doorState: 'init' }), {
-      lock: { hide_contactsensor: true },
-    }, prepare)
-    await vi.advanceTimersByTimeAsync(0)
-    client.details.mockResolvedValue(details({ status: 'locked', doorState: 'open' }))
-    await lock.refreshStatus()
-    expect(await door(accessory)).toBe('no sensor')
+    it('does not count a jump of the clock', async () => {
+      const { accessory, lock } = await setUpDoor()
+      vi.setSystemTime(Date.now() + 24 * 60 * MINUTE)
+      await lock.refreshStatus()
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+    })
+
+    type Door = Awaited<ReturnType<typeof setUpDoor>>
+    const answer = (status: object, bridge?: string) => async ({ client, lock }: Door) => {
+      client.details.mockResolvedValueOnce(details(status, bridge))
+      await lock.refreshStatus()
+    }
+    const event = (doorState: string, state = locked) => async ({ lock }: Door) => {
+      lock.lockEvent = { ...state, doorState }
+      await lock.parseEventStatus()
+    }
+
+    it.each<[string, (door: Door) => Promise<unknown>]>([
+      [
+        'an answer with open',
+        answer({ status: 'locked', doorState: 'open' }),
+      ],
+      [
+        'an answer with closed',
+        answer({ status: 'locked', doorState: 'closed' }),
+      ],
+      [
+        'an answer without a door state',
+        answer({ status: 'locked' }),
+      ],
+      [
+        'an answer with an empty door state',
+        answer({ status: 'locked', doorState: '' }),
+      ],
+      [
+        'an answer with a door state that is not known',
+        answer({ status: 'locked', doorState: 'something new' }),
+      ],
+      [
+        'an answer that does not know the lock',
+        answer({ status: 'unknown', doorState: 'init' }),
+      ],
+      [
+        'an answer with the bridge offline',
+        answer({ status: 'locked', doorState: 'init' }, 'offline'),
+      ],
+      [
+        'an answer without any state',
+        async ({ client, lock }) => {
+          client.details.mockResolvedValueOnce({ battery: 0.5 })
+          await lock.refreshStatus()
+        },
+      ],
+      [
+        'an event with open',
+        event('open'),
+      ],
+      [
+        'an event with closed',
+        event('closed'),
+      ],
+      [
+        'an event with open while the lock moves',
+        event('open', {
+          status: 'kAugLockState_Locking',
+          state: { locking: true },
+        } as any),
+      ],
+      [
+        'a reply to a lock command with closed',
+        async ({ lock }) => lock.applyOperationResult({
+          ...locked,
+          doorState: 'kAugDoorState_Closed',
+          state: { ...locked.state, open: false, closed: true },
+        }),
+      ],
+      [
+        'a request that august refuses',
+        async ({ client, lock }) => {
+          client.details.mockRejectedValueOnce(new Error('403'))
+          await lock.refreshStatus().catch(() => {})
+        },
+      ],
+      [
+        'a request that gets no answer',
+        async ({ lock }) => {
+          lock.platform.connectivity.execute.mockResolvedValueOnce(undefined)
+          await lock.refreshStatus()
+        },
+      ],
+      [
+        'a poll of the platform that fails',
+        async ({ lock }) => lock.refreshFailed(),
+      ],
+      [
+        'an outage',
+        async ({ lock }) => lock.connectionChanged(true),
+      ],
+    ])('the hour starts again after %s', async (_name, between) => {
+      const setUp = await setUpDoor()
+      const { accessory, ask } = setUp
+      const initNow = () => init({
+        dateTime: new Date().toISOString(),
+      })
+      await ask(initNow, 50)
+      await between(setUp)
+      await ask(initNow, 60)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(initNow, 10)
+      expect(await door(accessory)).toBe('no sensor')
+    })
+
+    it('the hour goes on after an event that says nothing about the door, or the same', async () => {
+      const { accessory, ask, lock } = await setUpDoor()
+      await ask(init(), 50)
+      lock.lockEvent = { ...unlocked }
+      await lock.parseEventStatus()
+      lock.lockEvent = { ...locked, doorState: 'init' }
+      await lock.parseEventStatus()
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(init(), 10)
+      expect(await door(accessory)).toBe('no sensor')
+    })
+
+    it('an event alone does not start the hour, only an answer', async () => {
+      const { accessory, ask, lock } = await setUpDoor(details({ status: 'locked', doorState: 'closed' }))
+      lock.lockEvent = { ...locked, doorState: 'init' }
+      await lock.parseEventStatus()
+      await ask(init(), 60)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(init(), 10)
+      expect(await door(accessory)).toBe('no sensor')
+    })
+
+    it('it stays without polls, and comes back to life with an event', async () => {
+      const [context, prepare] = saved(CLOSED)
+      const { accessory, lock } = setUpLock(context, undefined, init(), prepare)
+      await vi.advanceTimersByTimeAsync(24 * 60 * MINUTE)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      lock.lockEvent = { ...locked, doorState: 'closed' }
+      await lock.parseEventStatus()
+      expect(await door(accessory)).toBe(CLOSED)
+    })
+
+    it('in an answer that is older than an event, the door does not change', async () => {
+      const { accessory, ask, lock } = await setUpDoor(details({ status: 'locked', doorState: 'closed' }))
+      const now = Date.now()
+      lock.lockEvent = { ...locked, doorState: 'open' }
+      await lock.parseEventStatus(now)
+      await ask(init({
+        dateTime: new Date(now - 1000).toISOString(),
+      }), 90)
+      expect(await door(accessory)).toBe(OPEN)
+
+      await ask(init({
+        dateTime: new Date(now + 1000).toISOString(),
+      }), 60)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(init({
+        dateTime: new Date(now + 1000).toISOString(),
+      }), 10)
+      expect(await door(accessory)).toBe('no sensor')
+    })
+
+    it('with the same time as the answer before, that counts, and open does too', async () => {
+      const dateTime = new Date(Date.now() - MINUTE).toISOString()
+      const { accessory, ask } = await setUpDoor(details({ status: 'locked', doorState: 'closed', dateTime }))
+      expect(await door(accessory)).toBe(CLOSED)
+      await ask(init({ dateTime }), 10)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+      await ask(details({ status: 'locked', doorState: 'open', dateTime }), 10)
+      expect(await door(accessory)).toBe(OPEN)
+      await ask(init({ dateTime }), 70)
+      expect(await door(accessory)).toBe('no sensor')
+    })
+
+    it('in an event, an older answer does not show closed again', async () => {
+      const { accessory, ask, lock } = await setUpDoor(details({ status: 'locked', doorState: 'closed' }))
+      const now = Date.now()
+      lock.lockEvent = { ...locked, doorState: 'init' }
+      await lock.parseEventStatus(now)
+      await ask(details({
+        status: 'locked',
+        doorState: 'closed',
+        dateTime: new Date(now - 1000).toISOString(),
+      }), 10)
+      expect(await door(accessory)).toBe(NO_RESPONSE)
+    })
+
+    it('it is removed from an external lock too', async () => {
+      const { accessory, ask } = await setUpDoor(init(), { external: true })
+      await ask(init(), 60)
+      expect(await door(accessory)).toBe('no sensor')
+    })
+
+    it('a sensor that the user hides stays away, also after open', async () => {
+      const { accessory, ask } = await setUpDoor(init(), {
+        lock: { hide_contactsensor: true },
+      })
+      expect(await door(accessory)).toBe('no sensor')
+      await ask(init(), 70)
+      await ask(details({ status: 'locked', doorState: 'open' }), 10)
+      expect(await door(accessory)).toBe('no sensor')
+    })
   })
 
   it('is there on an external lock from the start, as homebridge does not save it', async () => {

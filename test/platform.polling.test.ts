@@ -91,6 +91,7 @@ function registerLocks(platform: AugustPlatform, count: number) {
       accessory: { displayName: `Lock ${i}` },
       lockUpdateInProgress: false,
       applyRefresh: vi.fn().mockResolvedValue(undefined),
+      refreshFailed: vi.fn(),
     }
     ;(platform as any).lockMechanisms.set(lock.device.lockId, lock)
     locks.push(lock)
@@ -360,6 +361,20 @@ describe('augustPlatform.startPolling', () => {
       platform.startPolling()
       await vi.advanceTimersByTimeAsync(31_000)
       expect(locks[1].applyRefresh).toHaveBeenCalledTimes(1)
+    })
+
+    it('tells a lock that it got no answer, or none that can be used', async () => {
+      const locks = registerLocks(platform, 3)
+      refused = ['lock-0']
+      locks[1].applyRefresh.mockRejectedValue(new Error('no battery'))
+      platform.startPolling()
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(locks.map(lock => lock.refreshFailed.mock.calls.length)).toEqual([1, 1, 0])
+
+      // Undefined is what a failed connection gives
+      ;(platform as any).connectivity.execute = async () => undefined
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(locks.map(lock => lock.refreshFailed.mock.calls.length)).toEqual([1, 2, 0])
     })
   })
 
