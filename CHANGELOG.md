@@ -5,6 +5,7 @@
 - docs: use the new certified by homebridge badge in the readme
 - fix(matter): tell the home app when a lock or unlock command failed
 - fix: look for the locks again when august cannot be reached at startup
+- chore(deps): dependency updates
 
 ## v3.5.3 (2026-12-28)
 
