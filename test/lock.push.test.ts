@@ -238,8 +238,8 @@ describe('an offline bridge', () => {
       },
     })
     expect(lock.bridgeOffline).toBe(false)
-    // Coming back pushes the real values again, replacing HomeKit's error
-    expect(lock.LockMechanism.Service.updateCharacteristic).toHaveBeenCalledWith(Characteristic.LockCurrentState, 1)
+    // Coming back first reads the state, and then replaces HomeKit's error with it
+    expect(lock.parseStatus.mock.invocationCallOrder[1]).toBeLessThan(lock.updateHomeKitCharacteristics.mock.invocationCallOrder[1])
   })
 
   it('never writes the secrets of a lock to the log', async () => {

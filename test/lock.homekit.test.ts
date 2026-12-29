@@ -14,6 +14,7 @@ vi.mock('august-yale', () => ({
 
 const { Accessory, Characteristic, HAPStatus, Service } = hap
 const { SECURED, UNSECURED } = Characteristic.LockTargetState
+const { UNKNOWN } = Characteristic.LockCurrentState
 const NO_RESPONSE = HAPStatus.SERVICE_COMMUNICATION_FAILURE
 
 const locked = {
@@ -67,7 +68,9 @@ function setUpLock(
     addSimpleProps,
   }
   const accessory = new PluginAccessory('Front Door', hap.uuid.generate('LOCK1'))
-  accessory.context = context
+  accessory.context = { ...context }
+  // The lock did not move while Homebridge was off, unless `fromSearch` says so
+  const { LockMechanismLockCurrentState } = context
   prepare(accessory)
   const log = {
     info: vi.fn(),
@@ -96,6 +99,16 @@ function setUpLock(
     LockName: 'Front Door',
     skuNumber: 'SKU',
     SerialNumber: 'SN123',
+    ...(LockMechanismLockCurrentState === undefined
+      ? {}
+      : {
+          battery: 0.5,
+          LockStatus: {
+            status: LockMechanismLockCurrentState === SECURED
+              ? 'locked'
+              : 'unlocked',
+          },
+        }),
     ...fromSearch,
   }
   const lock = new LockMechanism(platform as any, accessory as any, device as any)
@@ -256,14 +269,208 @@ describe('the lock state in the details from august', () => {
     expect(await current.handleGetRequest()).toBe(UNSECURED)
   })
 
-  it('changes nothing when august does not know it, and is read by a later poll', async () => {
-    const { client, current, lock } = setUpLock(lockedBefore(), async () => details('unknown'))
+  it.each([
+    'unknown',
+    'kAugLockState_UnknownStaticPosition',
+    'FAILED_BRIDGE_ERROR_LOCK_JAMMED',
+    'something new',
+  ])('is not shown as locked when it is %s, and is read by a later poll', async (status) => {
+    const { client, current, lock } = setUpLock(lockedBefore(), async () => details(status))
     await vi.advanceTimersByTimeAsync(0)
-    expect(await current.handleGetRequest()).toBe(SECURED)
+    expect(await current.handleGetRequest()).toBe(UNKNOWN)
 
     client.details.mockResolvedValue(details('unlocked'))
     await lock.refreshStatus()
     expect(await current.handleGetRequest()).toBe(UNSECURED)
+  })
+
+  it('is not the one of the last run when august cannot be asked', async () => {
+    const { current } = setUpLock(lockedBefore(), async () => {
+      throw new Error('429')
+    }, { LockStatus: undefined })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await current.handleGetRequest()).toBe(UNKNOWN)
+  })
+
+  it('is taken from the search for the locks when there are no polls', async () => {
+    const { client, current } = setUpLock(lockedBefore(), undefined, details('unlocked'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await current.handleGetRequest()).toBe(UNSECURED)
+    expect(client.details).not.toHaveBeenCalled()
+  })
+})
+
+describe('a poll after a lock event', () => {
+  const EVENT_AT = Date.parse('2026-12-29T12:00:00.000Z')
+  const { CONTACT_DETECTED: CLOSED, CONTACT_NOT_DETECTED: OPEN } = Characteristic.ContactSensorState
+  const poll = (status: string, doorState: string | undefined, seconds: number) => ({
+    battery: 0.5,
+    LockStatus: {
+      status,
+      doorState,
+      dateTime: new Date(EVENT_AT + seconds * 1000).toISOString(),
+    },
+  })
+
+  /** A lock that was locked with the door closed, by an event at EVENT_AT. */
+  async function afterEvent() {
+    const made = setUpLock(lockedBefore(), async () => poll('unlocked', 'open', -60))
+    await vi.advanceTimersByTimeAsync(0)
+    made.lock.lockEvent = { status: 'locked', doorState: 'closed', state: {} }
+    await made.lock.parseEventStatus(EVENT_AT)
+    await made.lock.updateHomeKitCharacteristics()
+    const door = made.accessory.getService(Service.ContactSensor)!.getCharacteristic(Characteristic.ContactSensorState)
+    const shown = async () => [await made.current.handleGetRequest(), await door.handleGetRequest().catch((status: unknown) => status)]
+    expect(await shown()).toEqual([SECURED, CLOSED])
+    return { ...made, shown }
+  }
+
+  it.each([
+    [
+      'newer, as an event was missed, is used',
+      'unlocked',
+      'open',
+      1,
+      [UNSECURED, OPEN],
+    ],
+    [
+      'older is not used',
+      'unlocked',
+      'open',
+      -1,
+      [SECURED, CLOSED],
+    ],
+    [
+      'newer that does not know the lock takes locked away',
+      'unknown',
+      undefined,
+      1,
+      [UNKNOWN, NO_RESPONSE],
+    ],
+    [
+      'newer without the door keeps the door',
+      'locked',
+      undefined,
+      1,
+      [SECURED, CLOSED],
+    ],
+  ])('that is %s', async (_name, status, doorState, seconds, expected) => {
+    const { client, lock, shown } = await afterEvent()
+    client.details.mockResolvedValue(poll(status as string, doorState as string | undefined, seconds as number))
+    await lock.refreshStatus()
+    expect(await shown()).toEqual(expected)
+  })
+
+  it('that does not know the lock and gives no time takes locked and closed away, until august knows it again', async () => {
+    const { client, lock, shown } = await afterEvent()
+    client.details.mockResolvedValue({
+      battery: 0.5,
+      LockStatus: { status: 'unknown' },
+    })
+    await lock.refreshStatus()
+    expect(await shown()).toEqual([UNKNOWN, NO_RESPONSE])
+
+    client.details.mockResolvedValue(poll('locked', 'closed', 0))
+    await lock.refreshStatus()
+    expect(await shown()).toEqual([SECURED, CLOSED])
+  })
+
+  it('is compared by the time that august gave the event', async () => {
+    const time = await import('../src/lock-state.js')
+    expect(time.eventTime(`${EVENT_AT}1234`)).toBeCloseTo(EVENT_AT, -1)
+    expect(time.eventTime(undefined)).toBe(Date.now())
+  })
+})
+
+describe('a lock event', () => {
+  async function after(event: object) {
+    const made = setUpLock(lockedBefore())
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await made.current.handleGetRequest()).toBe(SECURED)
+    made.lock.lockEvent = { state: {}, ...event }
+    await made.lock.parseEventStatus()
+    return made
+  }
+
+  it.each(['unknown', 'kAugLockState_UnknownStaticPosition', 'FAILED_BRIDGE_ERROR_LOCK_JAMMED'])('%s is not shown as locked', async (status) => {
+    const { current } = await after({ status })
+    expect(await current.handleGetRequest()).toBe(UNKNOWN)
+  })
+
+  it('about something else changes nothing', async () => {
+    const { current } = await after({ status: 'associated_bridge_online' })
+    expect(await current.handleGetRequest()).toBe(SECURED)
+  })
+
+  it('about something else does not bring an offline bridge back', async () => {
+    const { lock } = await after({ status: 'locked' })
+    await lock.setBridgeOffline(true, 'test')
+    lock.lockEvent = { status: 'associated_bridge_offline', state: {} }
+    await lock.parseEventStatus()
+    expect(lock.bridgeOffline).toBe(true)
+  })
+})
+
+describe('a lock that comes back after an outage', () => {
+  const online = (status: string) => ({
+    battery: 0.5,
+    LockStatus: { status },
+    Bridge: {
+      status: { current: 'online' },
+    },
+  })
+
+  /** Every change of the current state that HomeKit was told about. HAP leaves out the same value again. */
+  function watch(current: hap.Characteristic) {
+    const values: unknown[] = []
+    current.on('change', ({ newValue, oldValue }) => {
+      if (newValue !== oldValue) {
+        values.push(newValue)
+      }
+    })
+    return values
+  }
+
+  it.each([
+    [
+      'bridge',
+      async (lock: any) => lock.setBridgeOffline(true, 'test'),
+      async (lock: any) => lock.refreshStatus(),
+    ],
+    [
+      'connection',
+      async (lock: any) => lock.connectionChanged(true),
+      async (lock: any) => lock.connectionChanged(false),
+    ],
+  ])('shows the state that august has now, and nothing in between (%s)', async (_name, goOffline, comeBack) => {
+    const { client, current, lock } = setUpLock(lockedBefore(), async () => online('locked'))
+    await vi.advanceTimersByTimeAsync(0)
+    const values = watch(current)
+    await goOffline(lock)
+    expect(current.statusCode).toBe(NO_RESPONSE)
+
+    client.details.mockResolvedValue(online('unlocked'))
+    await comeBack(lock)
+    expect(values).toEqual([UNSECURED])
+    expect(current.statusCode).toBe(0)
+  })
+
+  it('is asked for its state, also without polls', async () => {
+    const { client, current, lock } = setUpLock(lockedBefore())
+    await vi.advanceTimersByTimeAsync(0)
+    await lock.connectionChanged(true)
+    client.details.mockResolvedValue(online('unlocked'))
+    await lock.connectionChanged(false)
+    expect(await current.handleGetRequest()).toBe(UNSECURED)
+  })
+
+  it('is not shown as locked when august does not answer', async () => {
+    const { client, current, lock } = setUpLock(lockedBefore(), async () => online('locked'))
+    await vi.advanceTimersByTimeAsync(0)
+    await lock.connectionChanged(true)
+    client.details.mockRejectedValue(new Error('429'))
+    await lock.connectionChanged(false)
+    expect(await current.handleGetRequest()).toBe(UNKNOWN)
   })
 })
 
@@ -419,7 +626,7 @@ describe('the door sensor', () => {
   })
 
   it('takes the error away again when the door is still closed', async () => {
-    const { accessory, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed' }))
+    const { accessory, client, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed' }))
     await vi.advanceTimersByTimeAsync(0)
     const state = accessory.getService(Service.ContactSensor)!.getCharacteristic(Characteristic.ContactSensorState)
     lock.lockEvent = { ...locked, doorState: 'something new' }
@@ -427,6 +634,8 @@ describe('the door sensor', () => {
     await lock.updateHomeKitCharacteristics()
     expect(state.statusCode).toBe(NO_RESPONSE)
 
+    const dateTime = new Date(Date.now() + 1000).toISOString()
+    client.details.mockResolvedValue(details({ status: 'locked', doorState: 'closed', dateTime }))
     await lock.refreshStatus()
     expect(state.statusCode).toBe(0)
     expect(state.value).toBe(CLOSED)

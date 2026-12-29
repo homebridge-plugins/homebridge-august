@@ -155,6 +155,8 @@ export interface lockStatus {
   lockId: string
   status: string
   doorState: string
+  // When August got this state
+  dateTime?: string
   state: state
 }
 

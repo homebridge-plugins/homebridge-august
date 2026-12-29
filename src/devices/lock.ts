@@ -12,7 +12,7 @@ import August from 'august-yale'
 import { Subject } from 'rxjs'
 import { debounceTime, tap } from 'rxjs/operators'
 
-import { doorPosition } from '../lock-state.js'
+import { doorPosition, eventTime, isNews, lockPosition, statusTime } from '../lock-state.js'
 import { toLogText } from '../redact.js'
 import { deviceBase } from './device.js'
 
@@ -74,9 +74,10 @@ export class LockMechanism extends deviceBase {
   // state then show as No Response in HomeKit, because August only has the
   // last state the bridge sent and it may be long out of date.
   bridgeOffline = false
-  // Whether the lock state is up to date: read from August, and kept so by the
-  // lock events since. Until then the next poll reads it.
-  private stateRead = false
+  // When the known states of the lock and the door are from, by the clock of
+  // August. 0 when nothing is known, and then any poll will do.
+  private lockStateAt = 0
+  private doorStateAt = 0
 
   // PubNub subscription cleanup function. Captured from August.subscribe()
   // so the subscription can be properly torn down (both when the lock is
@@ -112,7 +113,8 @@ export class LockMechanism extends deviceBase {
         Name: accessory.displayName,
         Service: accessory.getService(this.hap.Service.LockMechanism) ?? accessory.addService(this.hap.Service.LockMechanism) as Service,
         LockTargetState: accessory.context.LockMechanismLockTargetState ?? this.hap.Characteristic.LockTargetState.SECURED,
-        LockCurrentState: accessory.context.LockMechanismLockCurrentState ?? this.hap.Characteristic.LockCurrentState.UNKNOWN,
+        // Not the one of the last run, as the lock can have moved since
+        LockCurrentState: this.hap.Characteristic.LockCurrentState.UNKNOWN,
       }
       accessory.context.LockMechanism = this.LockMechanism as object
       // Seed the context key for updateCharacteristic change detection. The current
@@ -277,6 +279,27 @@ export class LockMechanism extends deviceBase {
       : this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED
   }
 
+  /** Take over what August says about the lock. */
+  private setLockPosition(position: 'locked' | 'unlocked' | 'unknown'): void {
+    if (!this.LockMechanism) {
+      return
+    }
+    const { SECURED, UNKNOWN, UNSECURED } = this.hap.Characteristic.LockCurrentState
+    this.LockMechanism.LockCurrentState = { locked: SECURED, unlocked: UNSECURED, unknown: UNKNOWN }[position]
+    // HomeKit has no unknown target
+    if (position !== 'unknown' && !this.lockUpdateInProgress) {
+      this.LockMechanism.LockTargetState = this.LockMechanism.LockCurrentState
+    }
+  }
+
+  /** From here on the lock can move without the plugin hearing of it. */
+  private forgetStates(): void {
+    this.setLockPosition('unknown')
+    this.setDoorPosition('unknown')
+    this.lockStateAt = 0
+    this.doorStateAt = 0
+  }
+
   /**
    * Parse the device status from the August api
    */
@@ -288,29 +311,29 @@ export class LockMechanism extends deviceBase {
         this.platform.augustConfig?.addSimpleProps(this.lockStatus)
       }
       if (this.lockStatus.state) {
+        const at = statusTime(this.lockStatus)
+        const lock = lockPosition(this.lockStatus) ?? 'unknown'
+        // August gives no time with the state of a lock that it cannot reach
+        const lost = lock === 'unknown' && Number.isNaN(at)
         // Lock Mechanism
-        if (this.LockMechanism && (this.lockStatus.state.unlocking || this.lockStatus.state.locking)) {
-          await this.warnLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}, locking/unlocking parseStatus`
-            + ` lockStatus: ${toLogText(this.lockStatus)}`)
-        }
-        // An event is newer than a poll that was already on its way, so the lock
-        // state of a poll is only used without one
-        if (!this.stateRead) {
-          this.stateRead = Boolean(this.lockStatus.state.locked || this.lockStatus.state.unlocked)
-          if (!this.device.lock?.hide_lock && this.LockMechanism?.Service && (this.lockStatus.state.locked !== this.lockStatus.state.unlocked)) {
-            this.LockMechanism.LockCurrentState = this.lockStatus.state.locked
-              ? this.hap.Characteristic.LockCurrentState.SECURED
-              : this.hap.Characteristic.LockCurrentState.UNSECURED
-            if (!this.lockUpdateInProgress) {
-              this.LockMechanism.LockTargetState = this.LockMechanism.LockCurrentState
-            }
-            await this.debugLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}`)
-            await this.debugLog(`LockTargetState: ${this.LockMechanism.LockTargetState}`)
+        if (lost || isNews(at, this.lockStateAt)) {
+          if (lock === 'moving') {
+            await this.warnLog(`LockCurrentState: ${this.LockMechanism?.LockCurrentState}, locking/unlocking parseStatus`
+              + ` lockStatus: ${toLogText(this.lockStatus)}`)
+          } else {
+            this.setLockPosition(lock)
+            this.lockStateAt = at || 0
+            await this.debugLog(`LockCurrentState: ${this.LockMechanism?.LockCurrentState}`)
+            await this.debugLog(`LockTargetState: ${this.LockMechanism?.LockTargetState}`)
           }
         }
-        // Contact Sensor
-        if (this.ContactSensor?.ContactSensorState === undefined) {
-          this.setDoorPosition(doorPosition(this.lockStatus) ?? 'unknown')
+        // Contact Sensor. An answer without the door does not change what is
+        // known about it, unless August does not know the lock either.
+        const door = doorPosition(this.lockStatus)
+        const isDoorNews = isNews(at, this.doorStateAt)
+        if (lost || (isDoorNews && (door || lock === 'unknown')) || this.doorStateAt === 0) {
+          this.setDoorPosition(door ?? 'unknown')
+          this.doorStateAt = (door && at) || 0
           await this.debugLog(`ContactSensorState: ${this.ContactSensor?.ContactSensorState}`)
           await this.giveDoorHint()
         }
@@ -342,51 +365,45 @@ export class LockMechanism extends deviceBase {
   }
 
   /**
-   * Parse the device status from the August api
+   * Parse the device status from an event of the August api
+   *
+   * @param at - When the event was sent, by the clock of August.
    */
-  async parseEventStatus(): Promise<void> {
+  async parseEventStatus(at = Date.now()): Promise<void> {
     await this.debugLog('parseEventStatus')
-    const retryCount = 1
     if (this.lockEvent) {
       if (this.lockEvent.state) {
         this.debugLog(`lockEvent: ${toLogText(this.lockEvent)}`)
-        // Only the bridge can have sent a lock event, so it is back online
-        await this.setBridgeOffline(false, 'lock event received')
-        // Lock Mechanism
         this.platform.augustConfig?.addSimpleProps(this.lockEvent)
-        if (this.lockEvent.state.locked || this.lockEvent.state.unlocked) {
-          this.stateRead = true
+        const lock = lockPosition(this.lockEvent)
+        const door = doorPosition(this.lockEvent)
+        // Only the bridge can have sent news about the lock or the door, so it is
+        // back online. Another event can be about the bridge going offline.
+        if (lock || door) {
+          await this.setBridgeOffline(false, 'lock event received')
         }
-        if (this.LockMechanism && (this.lockEvent.state.unlocking || this.lockEvent.state.locking)) {
+        // Lock Mechanism
+        if (lock === 'moving') {
           await this.debugLog(`is  ${this.lockEvent.state.unlocking
             ? 'Unlocking'
-            : this.lockEvent.state.locking ? 'Locking' : ''}, parseEventStatus`
+            : 'Locking'}, parseEventStatus`
             + ` lockEventState: ${JSON.stringify(this.lockEvent.state)}`)
           return
         }
-        if (!this.device.lock?.hide_lock && this.LockMechanism?.Service && (this.lockEvent.state.locked !== this.lockEvent.state.unlocked)) {
-          this.LockMechanism.LockCurrentState = this.lockEvent.state.locked
-            ? this.hap.Characteristic.LockCurrentState.SECURED
-            : this.lockEvent.state.unlocked
-              ? this.hap.Characteristic.LockCurrentState.UNSECURED
-              : retryCount > 1
-                ? this.hap.Characteristic.LockCurrentState.JAMMED
-                : this.hap.Characteristic.LockCurrentState.UNKNOWN
-          if (!this.lockUpdateInProgress) {
-            this.LockMechanism.LockTargetState = this.LockMechanism.LockCurrentState
-          }
-
-          if (this.LockMechanism.LockCurrentState === this.hap.Characteristic.LockCurrentState.UNKNOWN) {
-            await this.warnLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}, (UNKNOWN) parseEventStatus`
+        if (lock) {
+          this.setLockPosition(lock)
+          this.lockStateAt = at
+          if (lock === 'unknown') {
+            await this.warnLog(`LockCurrentState: ${this.LockMechanism?.LockCurrentState}, (UNKNOWN) parseEventStatus`
               + ` lockEvent: ${toLogText(this.lockEvent)}`)
           }
-          await this.debugLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}`)
-          await this.debugLog(`LockTargetState: ${this.LockMechanism.LockTargetState}`)
+          await this.debugLog(`LockCurrentState: ${this.LockMechanism?.LockCurrentState}`)
+          await this.debugLog(`LockTargetState: ${this.LockMechanism?.LockTargetState}`)
         }
         // Contact Sensor. An event that says nothing about the door changes nothing.
-        const door = doorPosition(this.lockEvent)
         if (door) {
           this.setDoorPosition(door)
+          this.doorStateAt = at
           await this.debugLog(`ContactSensorState: ${this.ContactSensor?.ContactSensorState}`)
         }
       } else {
@@ -431,8 +448,8 @@ export class LockMechanism extends deviceBase {
    * 'degraded' state — a probe is scheduled and the next poll cycle
    * will skip until the probe confirms recovery.
    */
-  async refreshStatus(): Promise<void> {
-    if (this.deviceRefreshRate === 0) {
+  async refreshStatus(alsoWithoutPolls = false): Promise<void> {
+    if (this.deviceRefreshRate === 0 && !alsoWithoutPolls) {
       await this.debugLog(`(refreshStatus) deviceRefreshRate: ${this.deviceRefreshRate}`)
       return
     }
@@ -593,11 +610,10 @@ export class LockMechanism extends deviceBase {
       return
     }
     this.bridgeOffline = offline
+    // Coming back, the caller first takes over what it knows and then shows it
     if (offline) {
-      this.setDoorPosition('unknown')
-    }
-    this.showStates()
-    if (offline) {
+      this.forgetStates()
+      this.showNoResponse()
       await this.warnLog(`Bridge offline (${reason}): showing the lock as No Response until it reconnects`)
     } else {
       await this.infoLog(`Bridge back online (${reason})`)
@@ -610,39 +626,28 @@ export class LockMechanism extends deviceBase {
    */
   async connectionChanged(offline: boolean): Promise<void> {
     if (offline) {
-      this.stateRead = false
-      this.setDoorPosition('unknown')
-    } else if (!this.lockUpdateInProgress) {
+      this.forgetStates()
+      this.showNoResponse()
+      return
+    }
+    if (!this.lockUpdateInProgress) {
       try {
-        await this.refreshStatus()
+        await this.refreshStatus(true)
       } catch (e: any) {
         await this.debugWarnLog(`Refresh after an outage failed: ${e?.message ?? e}`)
       }
     }
-    this.showStates()
+    await this.updateHomeKitCharacteristics()
   }
 
-  /**
-   * Shows the lock and door in HomeKit: as No Response, or with their current
-   * state. The state is pushed even when it did not change, since HomeKit can
-   * still hold the error.
-   */
-  private showStates(): void {
-    const states: Array<[Service | undefined, any, CharacteristicValue | undefined]> = this.device.lock?.hide_lock
-      ? []
-      : [
-          [this.LockMechanism?.Service, this.hap.Characteristic.LockCurrentState, this.LockMechanism?.LockCurrentState],
-          [this.LockMechanism?.Service, this.hap.Characteristic.LockTargetState, this.LockMechanism?.LockTargetState],
-        ]
-    if (!this.device.lock?.hide_contactsensor) {
-      states.push([this.ContactSensor?.Service, this.hap.Characteristic.ContactSensorState, this.ContactSensor?.ContactSensorState])
-    }
-    for (const [service, characteristic, value] of states) {
-      if (this.noResponse || value === undefined) {
-        service?.updateCharacteristic(characteristic, this.noResponseError())
-      } else {
-        service?.updateCharacteristic(characteristic, value)
-      }
+  /** Shows the lock and door as No Response in HomeKit. */
+  private showNoResponse(): void {
+    for (const [service, characteristic] of [
+      [this.LockMechanism?.Service, this.hap.Characteristic.LockCurrentState],
+      [this.LockMechanism?.Service, this.hap.Characteristic.LockTargetState],
+      [this.ContactSensor?.Service, this.hap.Characteristic.ContactSensorState],
+    ] as const) {
+      service?.updateCharacteristic(characteristic, this.noResponseError())
     }
   }
 
@@ -688,20 +693,20 @@ export class LockMechanism extends deviceBase {
    *
    * August only replies once the bridge has finished the operation, a few
    * seconds before the PubNub event arrives, so this lets HomeKit show the
-   * new state sooner. A reply that isn't a settled locked/unlocked state
+   * new state sooner. A reply that says nothing, or that the lock still moves,
    * is ignored and the PubNub event updates the state as before.
    */
-  async applyOperationResult(result: { state?: { locked?: boolean, unlocked?: boolean } } | undefined): Promise<boolean> {
-    if (!this.LockMechanism || !result?.state || result.state.locked === result.state.unlocked) {
+  async applyOperationResult(result: Parameters<typeof lockPosition>[0]): Promise<boolean> {
+    const position = lockPosition(result)
+    if (!this.LockMechanism || !position || position === 'moving') {
       await this.debugLog(`Operation result has no settled lock state: ${JSON.stringify(result?.state)}`)
       return false
     }
-    this.LockMechanism.LockCurrentState = result.state.locked
-      ? this.hap.Characteristic.LockCurrentState.SECURED
-      : this.hap.Characteristic.LockCurrentState.UNSECURED
-    this.stateRead = true
+    this.setLockPosition(position)
+    // From before the command: the first newer poll will do, but not one without a time
+    this.lockStateAt ||= 1
     await this.debugLog(`LockCurrentState from operation result: ${this.LockMechanism.LockCurrentState}`)
-    return true
+    return position !== 'unknown'
   }
 
   /**
@@ -713,8 +718,12 @@ export class LockMechanism extends deviceBase {
     if (!this.noResponse && !this.device.lock?.hide_lock && this.LockMechanism?.Service) {
       // LockTargetState
       await this.updateCharacteristic(this.LockMechanism.Service, 'LockMechanism', this.hap.Characteristic.LockTargetState, this.LockMechanism.LockTargetState, 'LockTargetState')
-      // LockCurrentState
-      await this.updateCharacteristic(this.LockMechanism.Service, 'LockMechanism', this.hap.Characteristic.LockCurrentState, this.LockMechanism.LockCurrentState, 'LockCurrentState', 1, 'Locked', 'Unlocked')
+      // LockCurrentState. Unknown is not a change to log or to remember.
+      if (this.LockMechanism.LockCurrentState === this.hap.Characteristic.LockCurrentState.UNKNOWN) {
+        this.LockMechanism.Service.updateCharacteristic(this.hap.Characteristic.LockCurrentState, this.LockMechanism.LockCurrentState)
+      } else {
+        await this.updateCharacteristic(this.LockMechanism.Service, 'LockMechanism', this.hap.Characteristic.LockCurrentState, this.LockMechanism.LockCurrentState, 'LockCurrentState', 1, 'Locked', 'Unlocked')
+      }
     }
     // Battery
     // BatteryLevel
@@ -815,11 +824,11 @@ export class LockMechanism extends deviceBase {
         }
       })
 
-      this.pubnubUnsubscribe = await this.pubnubAugust.subscribe(this.device.lockId, async (AugustEvent: lockEvent, timestamp: Date) => {
-        await this.debugLog(`AugustEvent: ${toLogText(AugustEvent)}, ${JSON.stringify(timestamp)}`)
+      this.pubnubUnsubscribe = await this.pubnubAugust.subscribe(this.device.lockId, async (AugustEvent: lockEvent, timetoken: string) => {
+        await this.debugLog(`AugustEvent: ${toLogText(AugustEvent)}, ${JSON.stringify(timetoken)}`)
         // Update HomeKit
         this.lockEvent = AugustEvent
-        await this.parseEventStatus()
+        await this.parseEventStatus(eventTime(timetoken))
         await this.updateHomeKitCharacteristics()
       })
     } else {
