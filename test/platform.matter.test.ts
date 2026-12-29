@@ -772,6 +772,158 @@ describe('augustMatterPlatform', () => {
     })
   })
 
+  describe('saved matter locks that the user excluded', () => {
+    const a = { lockId: 'AAA111', LockName: 'Front Door' }
+    const b = { lockId: 'BBB222', LockName: 'Back Door' }
+
+    /**
+     * Search for the locks with two saved ones, and give the names of those that
+     * were removed. August is asked once: `answer` is what it says, or an error.
+     */
+    async function removedAfter(answer: unknown, options: object = {}, contexts = true) {
+      platform = new AugustMatterPlatform(mockLog, {
+        ...mockConfig,
+        options: {
+          ...mockConfig.options,
+          ...options,
+        },
+      } as any, mockApi)
+      ;(platform as any).startMatterStatusPolling = vi.fn()
+      platform.augustCredentials = vi.fn()
+      for (const { lockId, LockName } of [a, b]) {
+        platform.configureMatterAccessory({
+          UUID: `matter-uuid-${lockId}`,
+          displayName: LockName,
+          context: contexts
+            ? { lockId }
+            : {},
+        } as any)
+      }
+      vi.mocked(August.details).mockReset()
+      if (answer instanceof Error) {
+        vi.mocked(August.details).mockRejectedValue(answer)
+      } else {
+        vi.mocked(August.details).mockResolvedValue(answer as any)
+      }
+      await platform.discoverDevices().catch(() => {})
+      const removed = mockMatterApi.unregisterPlatformAccessories.mock.calls
+        .flatMap(([, , accessories]: [string, string, MatterAccessory[]]) => accessories.map(x => x.displayName))
+      // What was not removed is still there for the plugin
+      expect([a, b].filter(x => !platform.matterAccessories.has(`matter-uuid-${x.lockId}`)).map(x => x.LockName)).toEqual(removed)
+      return removed
+    }
+
+    it.each([
+      [
+        'excluded',
+        [a, b],
+        {
+          excludeLockIds: ['BBB222'],
+        },
+      ],
+      [
+        'excluded, with the ID typed in another form',
+        [a, b],
+        {
+          excludeLockIds: ['bbb-222'],
+        },
+      ],
+      [
+        'excluded, and also gone from the account',
+        a,
+        {
+          excludeLockIds: ['BBB222'],
+        },
+      ],
+    ])('removes a lock that is %s, and no other', async (_name, answer, options) => {
+      expect(await removedAfter(answer, options)).toEqual(['Back Door'])
+    })
+
+    it('removes an excluded lock that was saved without its ID', async () => {
+      expect(await removedAfter([a, b], {
+        excludeLockIds: ['BBB222'],
+      }, false)).toEqual(['Back Door'])
+    })
+
+    it('removes the only lock of the account when it is excluded', async () => {
+      expect(await removedAfter([a, b], {
+        excludeLockIds: ['AAA111', 'BBB222'],
+      })).toEqual(['Front Door', 'Back Door'])
+    })
+
+    it.each([
+      [
+        'has both',
+        [a, b],
+      ],
+      [
+        'has them with the ID in another form',
+        [
+          { ...a, lockId: 'aaa111' },
+          { ...b, lockId: 'bbb222' },
+        ],
+      ],
+      ['is empty', []],
+      [
+        'is one lock without an ID',
+        { LockName: 'Front Door' },
+      ],
+      [
+        'has a lock without an ID',
+        [
+          a,
+          { LockName: 'Back Door' },
+        ],
+      ],
+      [
+        'is a refusal',
+        Object.assign(new Error('some message'), { statusCode: 403 }),
+      ],
+      [
+        'is an expired login',
+        Object.assign(new Error('GET failed with: 401'), { statusCode: 401 }),
+      ],
+      [
+        'is a network error',
+        new Error('getaddrinfo ENOTFOUND'),
+      ],
+      ['misses one, and has one lock', a],
+      [
+        'misses one, and has more locks',
+        [
+          a,
+          { lockId: 'CCC333', LockName: 'Garage' },
+        ],
+      ],
+      [
+        'misses both',
+        { lockId: 'CCC333', LockName: 'Garage' },
+      ],
+    ])('keeps both locks when the answer %s', async (_name, answer) => {
+      expect(await removedAfter(answer)).toEqual([])
+    })
+
+    it('keeps a missing lock when another one is excluded', async () => {
+      expect(await removedAfter(
+        { lockId: 'CCC333', LockName: 'Garage' },
+        {
+          excludeLockIds: ['BBB222'],
+        },
+      )).toEqual(['Back Door'])
+    })
+
+    it('keeps a lock that was saved without its ID when the list of excluded locks has an empty line', async () => {
+      expect(await removedAfter(a, {
+        excludeLockIds: ['', ' '],
+      }, false)).toEqual([])
+    })
+
+    it('keeps a lock that homebridge refused, or that could not be set up', async () => {
+      mockMatterApi.registerPlatformAccessories.mockRejectedValue(new Error('refused'))
+      expect(await removedAfter([a, b])).toEqual([])
+    })
+  })
+
   describe('polls that august refuses', () => {
     const device = { lockId: 'lock-1', LockName: 'Front Door' } as any
     let fetch: ReturnType<typeof vi.fn>

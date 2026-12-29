@@ -238,6 +238,7 @@ describe('august cannot be reached while homebridge runs', () => {
         },
       },
       registerPlatformAccessories: vi.fn(async () => {}),
+      unregisterPlatformAccessories: vi.fn(async () => {}),
       updateAccessoryState: vi.fn<(uuid: string, cluster: string, state: object) => Promise<void>>(async () => {}),
     }
     const pushed = () => matter.updateAccessoryState.mock.calls
@@ -275,6 +276,43 @@ describe('august cannot be reached while homebridge runs', () => {
       ])
       expect(client.lock).not.toHaveBeenCalled()
       expect(client.unlock).not.toHaveBeenCalled()
+    })
+
+    describe('a saved lock that is missing from the answer of august', () => {
+      it.each([
+        ['the first search', 0],
+        ['a later search', 1],
+      ])('stays, not known and not reachable, after %s', async (_name, failures) => {
+        for (let i = 0; i < failures; i++) {
+          vi.mocked(August.details).mockRejectedValueOnce(new NetworkError('getaddrinfo ENOTFOUND'))
+        }
+        Object.assign(api, { matter })
+        const platform = new AugustMatterPlatform(log, config, api)
+        platform.configureMatterAccessory({
+          UUID: 'lock-1',
+          displayName: 'Front Door',
+          context: { lockId: 'lock-1' },
+        } as any)
+        platform.configureMatterAccessory({
+          UUID: 'lock-2',
+          displayName: 'Back Door',
+          context: { lockId: 'lock-2' },
+        } as any)
+        await listeners.didFinishLaunching()
+        await vi.advanceTimersByTimeAsync(3_600_000)
+
+        const last = (id: string, key: string) => matter.updateAccessoryState.mock.calls
+          .filter(([uuid]) => uuid === id)
+          .map(([, , state]) => (state as Record<string, unknown>)[key])
+          .filter(x => x !== undefined)
+          .at(-1)
+        expect(August.details).toHaveBeenCalledTimes(failures + 1)
+        expect(last('lock-1', 'lockState')).toBe(1)
+        expect(last('lock-2', 'lockState')).toBe(0)
+        expect(last('lock-2', 'reachable')).toBe(false)
+        expect(matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
+        expect(platform.matterAccessories.has('lock-2')).toBe(true)
+      })
     })
 
     describe('a saved lock, when august cannot be reached at the start', () => {

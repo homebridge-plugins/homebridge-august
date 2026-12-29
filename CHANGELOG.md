@@ -14,6 +14,7 @@
 - fix: keep the phone number, verification code and install id out of the debug log
 - fix: say when august keeps refusing the login, and then ask it only every five minutes
 - fix(matter): show a saved lock as not reachable while august cannot be reached at the start
+- fix(matter): remove a saved lock that the user excluded, and no other lock
 
 ## v3.5.6 (2026-12-29)
 

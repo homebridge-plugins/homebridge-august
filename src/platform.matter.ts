@@ -24,6 +24,11 @@ const EXISTS_CHECKS = 20
 /** The longest wait after August refused polls. Each refusal in a row doubles the wait, up to this. */
 const MAX_REFUSED_WAIT_MS = 600_000
 
+/** A lock ID the way the excluded ones are compared: a user can type it in another form. */
+function normalizeLockId(lockId: unknown): string {
+  return String(lockId ?? '').toUpperCase().replace(/[^A-Z0-9]+/g, '')
+}
+
 /**
  * AugustMatterPlatform
  * Extends AugustPlatform to register August locks as Matter DoorLock accessories
@@ -146,6 +151,36 @@ export class AugustMatterPlatform extends AugustPlatform {
   override async discoverDevices(): Promise<void> {
     await super.discoverDevices()
     await this.sweepUnhandledHapAccessories()
+    await this.removeExcludedMatterLocks()
+  }
+
+  /**
+   * Remove the saved Matter locks that the user excluded, and no others. A lock that
+   * is missing from the answer of August stays: it can be missing by accident, and a
+   * removed lock loses its room and automations. See setupEnded() for what it shows.
+   */
+  private async removeExcludedMatterLocks(): Promise<void> {
+    const matterApi = this.api.matter
+    if (!matterApi) {
+      return
+    }
+    // An empty line in the settings is not a lock
+    const excludeLockIds = (this.config.options?.excludeLockIds ?? []).filter(normalizeLockId)
+    const excluded = new Set(excludeLockIds.map(normalizeLockId))
+    // A lock can be saved without its ID
+    const excludedUuids = new Set(excludeLockIds.map(lockId => matterApi.uuid.generate(lockId)))
+
+    for (const [uuid, accessory] of [...this.matterAccessories]) {
+      if (!excludedUuids.has(uuid) && !excluded.has(normalizeLockId(accessory.context?.lockId))) {
+        continue
+      }
+      await this.warnLog(`${accessory.displayName} is in "Exclude Lock IDs", so its Matter lock is removed.`)
+      try {
+        await this.tearDownMatterLock(uuid, accessory.displayName, matterApi)
+      } catch (e: any) {
+        await this.errorLog(`Matter: could not remove ${accessory.displayName}: ${e?.message ?? e}`)
+      }
+    }
   }
 
   private async sweepUnhandledHapAccessories(): Promise<void> {
