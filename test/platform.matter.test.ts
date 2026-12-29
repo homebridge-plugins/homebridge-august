@@ -697,6 +697,63 @@ describe('augustMatterPlatform', () => {
     })
   })
 
+  describe('polls that august refuses', () => {
+    const device = { lockId: 'lock-1', LockName: 'Front Door' } as any
+    let fetch: ReturnType<typeof vi.fn>
+    let started: number
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
+      started = Date.now()
+      fetch = vi.fn()
+      platform.fetchAndUpdateMatterLockState = fetch as any
+    })
+
+    afterEach(() => {
+      (platform as any).shutdownPlatform()
+      vi.useRealTimers()
+    })
+
+    /** The second of each poll, when these polls (1 is the first) are refused. */
+    async function pollTimes(isRefused: (poll: number) => boolean, seconds: number) {
+      const times: number[] = []
+      fetch.mockImplementation(async () => {
+        times.push((Date.now() - started) / 1000)
+        // Without a limit a loop without waits would never end the test
+        if (times.length < 50 && isRefused(times.length)) {
+          throw new Error('GET failed with: 429')
+        }
+      })
+      ;(platform as any).startMatterStatusPolling(device, 'uuid-1', mockMatterApi)
+      await vi.advanceTimersByTimeAsync(seconds * 1000)
+      return times
+    }
+
+    it('are repeated with growing waits, of at most ten minutes', async () => {
+      expect(await pollTimes(() => true, 2_800)).toEqual([
+        0,
+        60,
+        180,
+        420,
+        900,
+        1_500,
+        2_100,
+        2_700,
+      ])
+      expect(mockLog.warn).toHaveBeenCalledWith('Polling failed for Front Door: GET failed with: 429. Trying again in 60 seconds.')
+    })
+
+    it('go back to the normal rate once august answers', async () => {
+      expect(await pollTimes(poll => poll <= 2 || poll === 5, 330)).toEqual([0, 60, 180, 210, 240, 300, 330])
+    })
+
+    it('do not make a long refresh rate shorter', async () => {
+      (platform as any).platformRefreshRate = 3_600
+      expect(await pollTimes(() => true, 8_000)).toEqual([0, 3_600, 7_200])
+    })
+  })
+
   describe('the homekit lock of a lock that moves to matter', () => {
     const uuid = 'matter-uuid-lock-abc'
     const homekitLock = (UUID: string) => ({

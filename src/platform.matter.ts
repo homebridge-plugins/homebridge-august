@@ -19,6 +19,9 @@ import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 const EXISTS_CHECK_MS = 500
 const EXISTS_CHECKS = 20
 
+/** The longest wait after August refused polls. Each refusal in a row doubles the wait, up to this. */
+const MAX_REFUSED_WAIT_MS = 600_000
+
 /**
  * AugustMatterPlatform
  * Extends AugustPlatform to register August locks as Matter DoorLock accessories
@@ -522,21 +525,31 @@ export class AugustMatterPlatform extends AugustPlatform {
       this.matterPollingSubscriptions.delete(uuid)
     }
 
-    const subscription = timer(0, refreshRate * 1000)
+    const refreshMs = refreshRate * 1000
+    let refusals = 0
+    let waitUntil = 0
+    const subscription = timer(0, refreshMs)
       .pipe(
-        exhaustMap(() => this.fetchAndUpdateMatterLockState(device, uuid, matterApi)),
+        exhaustMap(async () => {
+          if (Date.now() < waitUntil) {
+            return
+          }
+          // An error must not get out of here. It would end the polling of this lock
+          // for good, and one that nothing handles takes the bridge down. August
+          // rate-limits, so a 429 during startup with several locks is enough for one.
+          // Asking again at once would only make August refuse for longer.
+          try {
+            await this.fetchAndUpdateMatterLockState(device, uuid, matterApi)
+            refusals = 0
+          } catch (e: any) {
+            refusals++
+            const wait = Math.min(refreshMs * 2 ** refusals, Math.max(refreshMs, MAX_REFUSED_WAIT_MS))
+            waitUntil = Date.now() + wait
+            this.log.warn(`Polling failed for ${device.LockName ?? uuid}: ${e?.message ?? e}. Trying again in ${wait / 1000} seconds.`)
+          }
+        }),
       )
-      // An error here would otherwise reach RxJS's default handler, which rethrows
-      // it outside any try/catch - taking the bridge down and ending this lock's
-      // polling for good. August rate-limits, so a 429 during startup with several
-      // locks is enough to trigger it. Report it and let the next tick try again.
-      .subscribe({
-        error: (error: any) => {
-          this.log.warn(`Polling failed for ${device.LockName ?? uuid}: ${error?.message ?? error}`)
-          this.matterPollingSubscriptions.delete(uuid)
-          this.startMatterStatusPolling(device, uuid, matterApi)
-        },
-      })
+      .subscribe()
     this.matterPollingSubscriptions.set(uuid, subscription)
   }
 
