@@ -167,9 +167,10 @@ export abstract class deviceBase {
       await this.debugLog(`updateCharacteristic ${CharacteristicName}: ${CharacteristicValue} (${CharacteristicValue === Value
         ? StatusMatch
         : StatusDoesNotMatch})`)
+      // Always pushed, as HomeKit can still hold an error. Its controllers are
+      // only told when the value is another one.
+      Service.updateCharacteristic(Characteristic, CharacteristicValue)
       if (contextBefore !== CharacteristicValue) {
-        // Value actually changed - push update to HomeKit
-        Service.updateCharacteristic(Characteristic, CharacteristicValue)
         // Only log state change messages when we had a prior known value (not initial discovery)
         if (contextBefore !== undefined && StatusMatch && StatusDoesNotMatch) {
           await this.infoLog(`was ${CharacteristicValue === Value

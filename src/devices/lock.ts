@@ -1,5 +1,6 @@
-import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
+import type { CharacteristicValue, HapStatusError, PlatformAccessory, Service } from 'homebridge'
 
+import type { DoorPosition } from '../lock-state.js'
 import type { AugustPlatform } from '../Platform.HAP.js'
 import type { device, devicesConfig, lockDetails, lockEvent, lockStatus } from '../settings.js'
 
@@ -11,6 +12,7 @@ import August from 'august-yale'
 import { Subject } from 'rxjs'
 import { debounceTime, tap } from 'rxjs/operators'
 
+import { doorPosition } from '../lock-state.js'
 import { toLogText } from '../redact.js'
 import { deviceBase } from './device.js'
 
@@ -49,8 +51,11 @@ export class LockMechanism extends deviceBase {
   private ContactSensor?: {
     Name: CharacteristicValue
     Service: Service
-    ContactSensorState: CharacteristicValue
+    // Undefined while it is not known, which HomeKit gets as No Response
+    ContactSensorState?: CharacteristicValue
   }
+
+  private doorHintGiven = false
 
   // Lock Mechanism
   lockEvent!: lockEvent
@@ -139,24 +144,12 @@ export class LockMechanism extends deviceBase {
         accessory.removeService(existingService)
         accessory.context.ContactSensor = {}
       }
-    } else {
-      accessory.context.ContactSensor = accessory.context.ContactSensor ?? {}
-      this.ContactSensor = {
-        Name: `${accessory.displayName} Contact Sensor`,
-        Service: accessory.getService(this.hap.Service.ContactSensor) ?? accessory.addService(this.hap.Service.ContactSensor) as Service,
-        ContactSensorState: accessory.context.ContactSensorContactSensorState ?? this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED,
-      }
-      accessory.context.ContactSensor = this.ContactSensor as object
-      // Seed context key for updateCharacteristic change detection
-      accessory.context.ContactSensorContactSensorState ??= this.ContactSensor.ContactSensorState
-      // Initialize Conact Sensor Characteristics
-      this.ContactSensor.Service
-        .setCharacteristic(this.hap.Characteristic.Name, this.ContactSensor.Name)
-        .getCharacteristic(this.hap.Characteristic.ContactSensorState)
-        .onGet(() => {
-          this.throwIfNoResponse()
-          return this.ContactSensor!.ContactSensorState
-        })
+    } else if (accessory.getService(this.hap.Service.ContactSensor) || device.external) {
+      // Any other lock gets it once August tells about the door, as a lock can be
+      // without DoorSense. A sensor that is there stays, even when August says
+      // nothing: removing it breaks automations. Homebridge does not save an
+      // external lock, so for that one it cannot be seen if there was a sensor.
+      this.ContactSensor = this.setUpContactSensor()
     }
 
     // Initialize Battery Service
@@ -191,7 +184,7 @@ export class LockMechanism extends deviceBase {
     // without a catch a rejection - a 429 while August is rate-limiting several
     // locks during startup, or missing credentials - becomes an unhandled
     // rejection and node ends the process.
-    this.refreshStatus().catch(async (e: any) => {
+    this.firstRefresh().catch(async (e: any) => {
       await this.debugWarnLog(`Initial refresh failed: ${e?.message ?? e}`)
     })
 
@@ -247,52 +240,79 @@ export class LockMechanism extends deviceBase {
     }
   }
 
+  private setUpContactSensor(): NonNullable<LockMechanism['ContactSensor']> {
+    const { accessory } = this
+    const sensor: NonNullable<LockMechanism['ContactSensor']> = {
+      Name: `${accessory.displayName} Contact Sensor`,
+      Service: accessory.getService(this.hap.Service.ContactSensor) ?? accessory.addService(this.hap.Service.ContactSensor) as Service,
+    }
+    accessory.context.ContactSensor = sensor as object
+    sensor.Service
+      .setCharacteristic(this.hap.Characteristic.Name, sensor.Name)
+      .getCharacteristic(this.hap.Characteristic.ContactSensorState)
+      .onGet(() => {
+        this.throwIfNoResponse()
+        if (sensor.ContactSensorState === undefined) {
+          throw this.noResponseError()
+        }
+        return sensor.ContactSensorState
+      })
+    return sensor
+  }
+
+  /** Take over what August says about the door. The first time, this adds the sensor. */
+  private setDoorPosition(position: DoorPosition): void {
+    if (this.device.lock?.hide_contactsensor) {
+      return
+    }
+    if (position === 'unknown') {
+      if (this.ContactSensor) {
+        this.ContactSensor.ContactSensorState = undefined
+      }
+      return
+    }
+    this.ContactSensor ??= this.setUpContactSensor()
+    this.ContactSensor.ContactSensorState = position === 'open'
+      ? this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED
+      : this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED
+  }
+
   /**
    * Parse the device status from the August api
    */
   async parseStatus(): Promise<void> {
     await this.debugLog('parseStatus')
-    const retryCount = 1
-    if (this.lockStatus) {
-      if (this.lockStatus.state) {
-      // Lock Mechanism
+    if (this.lockStatus && !this.bridgeOffline) {
+      // The details have the state only as a text
+      if (!this.lockStatus.state) {
         this.platform.augustConfig?.addSimpleProps(this.lockStatus)
+      }
+      if (this.lockStatus.state) {
+        // Lock Mechanism
         if (this.LockMechanism && (this.lockStatus.state.unlocking || this.lockStatus.state.locking)) {
           await this.warnLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}, locking/unlocking parseStatus`
             + ` lockStatus: ${toLogText(this.lockStatus)}`)
         }
-        if (!this.device.lock?.hide_lock && this.LockMechanism?.Service && (this.lockStatus.state.locked !== this.lockStatus.state.unlocked)) {
-          this.LockMechanism.LockCurrentState = this.lockStatus.state.locked
-            ? this.hap.Characteristic.LockCurrentState.SECURED
-            : this.lockStatus.state.unlocked
-              ? this.hap.Characteristic.LockCurrentState.UNSECURED
-              : retryCount > 1
-                ? this.hap.Characteristic.LockCurrentState.JAMMED
-                : this.hap.Characteristic.LockCurrentState.UNKNOWN
-          if (!this.lockUpdateInProgress) {
-            this.LockMechanism.LockTargetState = this.LockMechanism.LockCurrentState
+        // An event is newer than a poll that was already on its way, so the lock
+        // state of a poll is only used without one
+        if (!this.stateRead) {
+          this.stateRead = Boolean(this.lockStatus.state.locked || this.lockStatus.state.unlocked)
+          if (!this.device.lock?.hide_lock && this.LockMechanism?.Service && (this.lockStatus.state.locked !== this.lockStatus.state.unlocked)) {
+            this.LockMechanism.LockCurrentState = this.lockStatus.state.locked
+              ? this.hap.Characteristic.LockCurrentState.SECURED
+              : this.hap.Characteristic.LockCurrentState.UNSECURED
+            if (!this.lockUpdateInProgress) {
+              this.LockMechanism.LockTargetState = this.LockMechanism.LockCurrentState
+            }
+            await this.debugLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}`)
+            await this.debugLog(`LockTargetState: ${this.LockMechanism.LockTargetState}`)
           }
-
-          if (this.LockMechanism.LockCurrentState === this.hap.Characteristic.LockCurrentState.UNKNOWN) {
-            await this.warnLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}, (UNKNOWN) parseStatus`
-              + ` lockStatus: ${toLogText(this.lockStatus)}`)
-          }
-          await this.debugLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}`)
-          await this.debugLog(`LockTargetState: ${this.LockMechanism.LockTargetState}`)
         }
         // Contact Sensor
-        if (!this.device.lock?.hide_contactsensor && this.ContactSensor?.Service) {
-        // ContactSensorState
-          this.ContactSensor.ContactSensorState = this.lockStatus.state.open
-            ? this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED
-            : this.lockStatus.state.closed
-              ? this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED
-              : this.lockStatus.doorState?.includes('open')
-                ? this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED
-                : this.lockStatus.doorState?.includes('closed')
-                  ? this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED
-                  : this.ContactSensor.ContactSensorState
-          await this.debugLog(`ContactSensorState: ${this.ContactSensor.ContactSensorState}`)
+        if (this.ContactSensor?.ContactSensorState === undefined) {
+          this.setDoorPosition(doorPosition(this.lockStatus) ?? 'unknown')
+          await this.debugLog(`ContactSensorState: ${this.ContactSensor?.ContactSensorState}`)
+          await this.giveDoorHint()
         }
       } else {
         await this.debugWarnLog(`lockStatus state: ${toLogText(this.lockStatus)}`)
@@ -363,24 +383,40 @@ export class LockMechanism extends deviceBase {
           await this.debugLog(`LockCurrentState: ${this.LockMechanism.LockCurrentState}`)
           await this.debugLog(`LockTargetState: ${this.LockMechanism.LockTargetState}`)
         }
-        // Contact Sensor
-        if (!this.device.lock?.hide_contactsensor && this.ContactSensor?.Service) {
-        // ContactSensorState
-          this.ContactSensor.ContactSensorState = this.lockEvent.state.open
-            ? this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED
-            : this.lockEvent.state.closed
-              ? this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED
-              : this.lockEvent.doorState === 'open'
-                ? this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED
-                : this.lockEvent.doorState === 'closed'
-                  ? this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED
-                  : this.ContactSensor.ContactSensorState
-          await this.debugLog(`ContactSensorState: ${this.ContactSensor.ContactSensorState}`)
+        // Contact Sensor. An event that says nothing about the door changes nothing.
+        const door = doorPosition(this.lockEvent)
+        if (door) {
+          this.setDoorPosition(door)
+          await this.debugLog(`ContactSensorState: ${this.ContactSensor?.ContactSensorState}`)
         }
       } else {
         await this.debugWarnLog(`lovckEvent state: ${toLogText(this.lockStatus)}`)
       }
     }
+  }
+
+  /** Tells once why there is no door state, as a lock without DoorSense never gets one. */
+  private async giveDoorHint(): Promise<void> {
+    if (this.ContactSensor && this.ContactSensor.ContactSensorState === undefined && !this.doorHintGiven) {
+      this.doorHintGiven = true
+      await this.infoLog('August does not say if the door is open or closed, so the door sensor shows No Response.'
+        + ' If this lock has no door sensor, turn on "Hide Lock\'s Contact Sensor" for it in the plugin settings.')
+    }
+  }
+
+  /**
+   * Shows what August said about the lock when the plugin looked for the locks,
+   * a moment ago. That is all there is with a refresh rate of 0, or when the
+   * request for the latest state fails.
+   */
+  private async firstRefresh(): Promise<void> {
+    if (this.device.LockStatus) {
+      await this.applyRefresh({
+        ...this.device,
+        LockStatus: { ...this.device.LockStatus },
+      } as unknown as lockDetails)
+    }
+    await this.refreshStatus()
   }
 
   /**
@@ -430,13 +466,6 @@ export class LockMechanism extends deviceBase {
     const bridgeStatus = lockDetails.Bridge?.status?.current
     if (bridgeStatus === 'offline' || bridgeStatus === 'online') {
       await this.setBridgeOffline(bridgeStatus === 'offline', `August reports the bridge ${bridgeStatus}`)
-    }
-    // The details have the state only as a text. An event is newer than a poll
-    // that was already on its way, so the text is only used without one.
-    if (!this.stateRead && this.lockStatus && !this.lockStatus.state) {
-      this.platform.augustConfig?.addSimpleProps(this.lockStatus)
-      const state = this.lockStatus.state as lockStatus['state'] | undefined
-      this.stateRead = Boolean(state?.locked || state?.unlocked)
     }
     await this.parseStatus()
     await this.updateHomeKitCharacteristics()
@@ -564,6 +593,9 @@ export class LockMechanism extends deviceBase {
       return
     }
     this.bridgeOffline = offline
+    if (offline) {
+      this.setDoorPosition('unknown')
+    }
     this.showStates()
     if (offline) {
       await this.warnLog(`Bridge offline (${reason}): showing the lock as No Response until it reconnects`)
@@ -579,6 +611,7 @@ export class LockMechanism extends deviceBase {
   async connectionChanged(offline: boolean): Promise<void> {
     if (offline) {
       this.stateRead = false
+      this.setDoorPosition('unknown')
     } else if (!this.lockUpdateInProgress) {
       try {
         await this.refreshStatus()
@@ -605,12 +638,10 @@ export class LockMechanism extends deviceBase {
       states.push([this.ContactSensor?.Service, this.hap.Characteristic.ContactSensorState, this.ContactSensor?.ContactSensorState])
     }
     for (const [service, characteristic, value] of states) {
-      if (service && value !== undefined) {
-        if (this.noResponse) {
-          service.updateCharacteristic(characteristic, new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE))
-        } else {
-          service.updateCharacteristic(characteristic, value)
-        }
+      if (this.noResponse || value === undefined) {
+        service?.updateCharacteristic(characteristic, this.noResponseError())
+      } else {
+        service?.updateCharacteristic(characteristic, value)
       }
     }
   }
@@ -620,9 +651,13 @@ export class LockMechanism extends deviceBase {
     return this.bridgeOffline || this.platform.connectivity?.getState() === 'offline'
   }
 
+  private noResponseError(): HapStatusError {
+    return new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+  }
+
   private throwIfNoResponse(): void {
     if (this.noResponse) {
-      throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+      throw this.noResponseError()
     }
   }
 
@@ -689,6 +724,10 @@ export class LockMechanism extends deviceBase {
     // Contact Sensor
     if (!this.noResponse && !this.device.lock?.hide_contactsensor && this.ContactSensor?.Service) {
       // ContactSensorState
+      if (this.ContactSensor.ContactSensorState === undefined) {
+        this.ContactSensor.Service.updateCharacteristic(this.hap.Characteristic.ContactSensorState, this.noResponseError())
+        return
+      }
       await this.updateCharacteristic(this.ContactSensor.Service, 'ContactSensor', this.hap.Characteristic.ContactSensorState, this.ContactSensor.ContactSensorState, 'ContactSensorState', 1, 'Opened', 'Closed')
     }
   }
@@ -725,7 +764,7 @@ export class LockMechanism extends deviceBase {
           + ' answered HomeKit anyway and the request carries on in the background')
       }
       if (answer === 'failed') {
-        throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE)
+        throw this.noResponseError()
       }
       this.throwIfNoResponse()
     }

@@ -33,6 +33,10 @@ class PluginAccessory extends Accessory {
 /** What august-yale does: the text of the status as separate flags. */
 function addSimpleProps(status: any) {
   status.state = { locked: status.status === 'locked', unlocked: status.status === 'unlocked' }
+  if (status.doorState) {
+    status.state.open = status.doorState === 'kAugDoorState_Open' || status.doorState === 'open'
+    status.state.closed = status.doorState === 'kAugDoorState_Closed' || status.doorState === 'closed'
+  }
 }
 
 /** A promise that the test settles itself. */
@@ -46,8 +50,16 @@ function answerLater() {
   return { promise, resolve, reject }
 }
 
-/** Give `details` for a lock that is polled, the first time at once. */
-function setUpLock(context: Record<string, any> = {}, details?: () => Promise<unknown>) {
+/**
+ * Give `details` for a lock that is polled, the first time at once. `fromSearch`
+ * is added to what August said about the lock when the plugin looked for it.
+ */
+function setUpLock(
+  context: Record<string, any> = {},
+  details?: () => Promise<unknown>,
+  fromSearch: object = {},
+  prepare: (accessory: PluginAccessory) => void = () => {},
+) {
   const client = {
     lock: vi.fn<() => Promise<unknown>>(async () => locked),
     unlock: vi.fn<() => Promise<unknown>>(async () => unlocked),
@@ -56,6 +68,7 @@ function setUpLock(context: Record<string, any> = {}, details?: () => Promise<un
   }
   const accessory = new PluginAccessory('Front Door', hap.uuid.generate('LOCK1'))
   accessory.context = context
+  prepare(accessory)
   const log = {
     info: vi.fn(),
     warn: vi.fn(),
@@ -83,6 +96,7 @@ function setUpLock(context: Record<string, any> = {}, details?: () => Promise<un
     LockName: 'Front Door',
     skuNumber: 'SKU',
     SerialNumber: 'SN123',
+    ...fromSearch,
   }
   const lock = new LockMechanism(platform as any, accessory as any, device as any)
   const service = accessory.getService(Service.LockMechanism)!
@@ -250,5 +264,180 @@ describe('the lock state in the details from august', () => {
     client.details.mockResolvedValue(details('unlocked'))
     await lock.refreshStatus()
     expect(await current.handleGetRequest()).toBe(UNSECURED)
+  })
+})
+
+describe('the door sensor', () => {
+  const { CONTACT_DETECTED: CLOSED, CONTACT_NOT_DETECTED: OPEN } = Characteristic.ContactSensorState
+  const details = (LockStatus: object, bridge = 'online') => ({
+    battery: 0.5,
+    LockStatus,
+    Bridge: {
+      status: { current: bridge },
+    },
+  })
+
+  /** What HomeKit gets for the door: a value, the status of an error, or that there is no sensor. */
+  function door(accessory: PluginAccessory) {
+    const sensor = accessory.getService(Service.ContactSensor)
+    return sensor
+      ? sensor.getCharacteristic(Characteristic.ContactSensorState).handleGetRequest().catch((status: unknown) => status)
+      : 'no sensor'
+  }
+
+  /** The sensor that Homebridge saved, with what the plugin showed last. */
+  const saved = (value: number) => [
+    { ContactSensorContactSensorState: value },
+    (accessory: PluginAccessory) => {
+      accessory.addService(Service.ContactSensor).updateCharacteristic(Characteristic.ContactSensorState, value)
+    },
+  ] as const
+
+  it.each([
+    [
+      'without DoorSense',
+      { status: 'locked', doorState: 'init' },
+    ],
+    [
+      'that says nothing about a door',
+      { status: 'locked' },
+    ],
+    [
+      'that august knows nothing about',
+      { status: 'unknown' },
+    ],
+  ])('is not added to a new lock %s', async (_name, status) => {
+    const { accessory, lock } = setUpLock({}, async () => details(status), details(status))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await door(accessory)).toBe('no sensor')
+
+    lock.lockEvent = { ...unlocked }
+    await lock.parseEventStatus()
+    expect(await door(accessory)).toBe('no sensor')
+  })
+
+  it.each([
+    ['open', OPEN],
+    ['kAugDoorState_Open', OPEN],
+    ['closed', CLOSED],
+    ['kAugDoorState_Closed', CLOSED],
+  ])('is added to a new lock whose door is %s, also without polls', async (doorState, expected) => {
+    const { accessory, client } = setUpLock({}, undefined, details({ status: 'locked', doorState }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await door(accessory)).toBe(expected)
+    expect(client.details).not.toHaveBeenCalled()
+  })
+
+  it('is added when the first news about the door comes later', async () => {
+    const { accessory, client, lock } = setUpLock({}, async () => details({ status: 'unknown' }, 'offline'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await door(accessory)).toBe('no sensor')
+
+    client.details.mockResolvedValue(details({ status: 'locked', doorState: 'open' }))
+    await lock.refreshStatus()
+    expect(await door(accessory)).toBe(OPEN)
+  })
+
+  it('is added by an event about the door', async () => {
+    const { accessory, lock } = setUpLock()
+    lock.lockEvent = {
+      ...locked,
+      doorState: 'open',
+      state: { ...locked.state, open: true, closed: false },
+    }
+    await lock.parseEventStatus()
+    expect(await door(accessory)).toBe(OPEN)
+  })
+
+  it.each([
+    [
+      'says nothing about it',
+      async () => details({ status: 'locked' }),
+      {},
+    ],
+    [
+      'says that there is none',
+      async () => details({ status: 'locked', doorState: 'init' }),
+      {},
+    ],
+    [
+      'cannot be asked',
+      async () => {
+        throw new Error('429')
+      },
+      {},
+    ],
+    ['is not asked', undefined, {}],
+    [
+      'reports the bridge offline',
+      async () => details({ status: 'locked', doorState: 'closed' }, 'offline'),
+      {},
+    ],
+  ])('that was there before stays, with no response instead of closed, when august %s', async (_name, answer, fromSearch) => {
+    const [context, prepare] = saved(CLOSED)
+    const { accessory } = setUpLock(context, answer, fromSearch, prepare)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await door(accessory)).toBe(NO_RESPONSE)
+  })
+
+  it('that was there before shows what august says now', async () => {
+    const [context, prepare] = saved(CLOSED)
+    const { accessory } = setUpLock(context, undefined, details({ status: 'locked', doorState: 'open' }), prepare)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await door(accessory)).toBe(OPEN)
+  })
+
+  it('is always there on an external lock, which homebridge does not save', async () => {
+    const { accessory } = setUpLock({}, undefined, { external: true })
+    expect(await door(accessory)).toBe(NO_RESPONSE)
+  })
+
+  it('is removed when the user hides it, and not added again', async () => {
+    const [context, prepare] = saved(OPEN)
+    const status = details({ status: 'locked', doorState: 'open' })
+    const { accessory } = setUpLock(context, async () => status, {
+      ...status,
+      lock: { hide_contactsensor: true },
+    }, prepare)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await door(accessory)).toBe('no sensor')
+  })
+
+  it('shows no response after an offline bridge, until august tells about the door again', async () => {
+    const { accessory, client, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed' }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(await door(accessory)).toBe(CLOSED)
+
+    await lock.setBridgeOffline(true, 'test')
+    client.details.mockResolvedValue(details({ status: 'locked' }))
+    await lock.refreshStatus()
+    expect(await door(accessory)).toBe(NO_RESPONSE)
+
+    client.details.mockResolvedValue(details({ status: 'locked', doorState: 'open' }))
+    await lock.refreshStatus()
+    expect(await door(accessory)).toBe(OPEN)
+  })
+
+  it('takes the error away again when the door is still closed', async () => {
+    const { accessory, lock } = setUpLock({}, async () => details({ status: 'locked', doorState: 'closed' }))
+    await vi.advanceTimersByTimeAsync(0)
+    const state = accessory.getService(Service.ContactSensor)!.getCharacteristic(Characteristic.ContactSensorState)
+    lock.lockEvent = { ...locked, doorState: 'something new' }
+    await lock.parseEventStatus()
+    await lock.updateHomeKitCharacteristics()
+    expect(state.statusCode).toBe(NO_RESPONSE)
+
+    await lock.refreshStatus()
+    expect(state.statusCode).toBe(0)
+    expect(state.value).toBe(CLOSED)
+  })
+
+  it('tells once how to remove a sensor that never works', async () => {
+    const [context, prepare] = saved(CLOSED)
+    const { lock, log } = setUpLock(context, async () => details({ status: 'locked', doorState: 'init' }), {}, prepare)
+    await vi.advanceTimersByTimeAsync(0)
+    await lock.refreshStatus()
+    const hints = log.info.mock.calls.filter(x => String(x[1]).includes('Hide Lock\'s Contact Sensor'))
+    expect(hints).toHaveLength(1)
   })
 })

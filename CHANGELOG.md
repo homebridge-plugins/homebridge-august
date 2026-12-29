@@ -6,6 +6,7 @@
 - fix: keep the homekit locks when matter is only on for external accessories
 - fix(matter): remove a homekit lock only when its matter lock exists
 - fix: show no response for a saved lock that the plugin could not set up
+- fix: show the door as closed only when august says so, and add no door sensor without one
 
 ## v3.5.6 (2026-12-29)
 
