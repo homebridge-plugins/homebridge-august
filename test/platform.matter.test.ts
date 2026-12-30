@@ -983,9 +983,13 @@ describe('augustMatterPlatform', () => {
 
   describe('the homekit lock of a lock that moves to matter', () => {
     const uuid = 'matter-uuid-lock-abc'
+    const gone = 'matter-uuid-gone'
     const homekitLock = (UUID: string) => ({
       UUID,
       displayName: 'Front Door',
+      context: UUID === uuid
+        ? { lockId: 'lock-abc' }
+        : {},
       getService: () => undefined,
     }) as unknown as PlatformAccessory
 
@@ -1000,7 +1004,7 @@ describe('augustMatterPlatform', () => {
       ;(platform as any).startMatterStatusPolling = vi.fn()
       platform.augustCredentials = vi.fn()
       await platform.configureAccessory(homekitLock(uuid))
-      await platform.configureAccessory(homekitLock('gone'))
+      await platform.configureAccessory(homekitLock(gone))
       const discovery = platform.discoverDevices().catch((e: Error) => e.message)
       await vi.advanceTimersByTimeAsync(60_000)
       return discovery
@@ -1018,7 +1022,7 @@ describe('augustMatterPlatform', () => {
 
     it('is removed when the matter lock exists', async () => {
       await restart()
-      expect(removed()).toEqual([uuid, 'gone'])
+      expect(removed()).toEqual([uuid])
       expect(mockLog.error).not.toHaveBeenCalled()
     })
 
@@ -1028,13 +1032,13 @@ describe('augustMatterPlatform', () => {
         ? { lockState: 0 }
         : undefined)
       await restart()
-      expect(removed()).toEqual([uuid, 'gone'])
+      expect(removed()).toEqual([uuid])
     })
 
     it('stays when homebridge dropped the matter lock without an error, also in the sweep after it', async () => {
       mockMatterApi.getAccessoryState.mockResolvedValue(undefined)
       await restart()
-      expect(removed()).toEqual(['gone'])
+      expect(removed()).toEqual([])
       expect(mockLog.error).toHaveBeenCalledWith(expect.stringContaining('its HomeKit lock was not removed'))
     })
 
@@ -1044,52 +1048,58 @@ describe('augustMatterPlatform', () => {
       expect(removed()).toEqual([])
     })
 
+    it('stays when august does not list it, and the log says so once', async () => {
+      await restart()
+      await platform.discoverDevices()
+      await vi.advanceTimersByTimeAsync(60_000)
+
+      expect(removed()).not.toContain(gone)
+      expect(vi.mocked(mockLog.warn).mock.calls.filter(([line]) => String(line).includes('August does not list'))).toHaveLength(1)
+    })
+
+    it('is replaced when august lists it again', async () => {
+      await restart()
+      vi.mocked(August.details).mockResolvedValue({ lockId: 'gone', LockName: 'Back Door' } as any)
+      await platform.discoverDevices()
+
+      expect(removed()).toEqual([uuid, gone])
+    })
+
+    it.each([
+      [
+        'excluded',
+        {
+          excludeLockIds: ['lock-abc'],
+        },
+      ],
+      [
+        'excluded, with the ID typed in another form',
+        {
+          excludeLockIds: ['LOCKABC'],
+        },
+      ],
+      [
+        'hidden',
+        {
+          devices: [
+            { lockId: 'lock-abc', hide_device: true },
+          ],
+        },
+      ],
+    ])('is removed when it is %s, and no other', async (_name, options) => {
+      Object.assign(mockConfig.options!, options)
+      await restart()
+      expect(removed()).toEqual([uuid])
+    })
+
     it('stays when there is no matter api', async () => {
       Object.assign(mockApi, { matter: undefined })
       await restart()
-      expect(removed()).toEqual(['gone'])
+      expect(removed()).toEqual([])
     })
   })
 
   describe('pendingHapCleanup sweep after discovery', () => {
-    it('should unregister staged HAP accessories that were not handled during discovery', async () => {
-      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
-
-      // Stage two HAP accessories from a previous session
-      const orphanedHap1 = {
-        UUID: 'hap-orphan-1',
-        displayName: 'Removed Lock 1',
-        getService: () => undefined,
-      } as unknown as PlatformAccessory
-      const orphanedHap2 = {
-        UUID: 'hap-orphan-2',
-        displayName: 'Removed Lock 2',
-        getService: () => undefined,
-      } as unknown as PlatformAccessory
-      await platform.configureAccessory(orphanedHap1)
-      await platform.configureAccessory(orphanedHap2)
-
-      // Stub super.discoverDevices so it's a no-op (doesn't touch pendingHapCleanup)
-      // A real discovery that got a lock list back - which is what makes the
-      // sweep safe in the first place
-      const baseProto = Object.getPrototypeOf(Object.getPrototypeOf(platform))
-      vi.spyOn(baseProto, 'discoverDevices').mockImplementation(async () => {
-        (platform as any).discoveryReturnedDevices = true
-      })
-
-      await platform.discoverDevices()
-
-      // Both staged HAP accessories should have been unregistered since neither
-      // had a matching Lock() call during discovery
-      expect(mockApi.unregisterPlatformAccessories).toHaveBeenCalledWith(
-        'homebridge-august',
-        'August',
-        expect.arrayContaining([orphanedHap1, orphanedHap2]),
-      )
-      // Map should be empty after the sweep
-      expect((platform as any).pendingHapCleanup.size).toBe(0)
-    })
-
     it('should leave handled HAP accessories alone (those already removed by Lock())', async () => {
       platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
 
@@ -1124,41 +1134,6 @@ describe('augustMatterPlatform', () => {
 
       expect(mockApi.unregisterPlatformAccessories).not.toHaveBeenCalled()
       expect((platform as any).pendingHapCleanup.size).toBe(1)
-    })
-
-    it('should only sweep the orphans, not the locks that were successfully migrated', async () => {
-      platform = new AugustMatterPlatform(mockLog, mockConfig, mockApi)
-
-      // One lock that will be migrated (has matching active lock in account)
-      // and one orphan that no longer exists in the account
-      const migrated = {
-        UUID: 'hap-migrated',
-        displayName: 'Still Active',
-        getService: () => undefined,
-      } as unknown as PlatformAccessory
-      const orphan = {
-        UUID: 'hap-orphan',
-        displayName: 'Deleted From Account',
-        getService: () => undefined,
-      } as unknown as PlatformAccessory
-      await platform.configureAccessory(migrated)
-      await platform.configureAccessory(orphan)
-
-      // Simulate a successful Lock() call for the 'migrated' UUID by removing
-      // that entry from pendingHapCleanup directly (mimicking what Lock() does).
-      const baseProto = Object.getPrototypeOf(Object.getPrototypeOf(platform))
-      vi.spyOn(baseProto, 'discoverDevices').mockImplementation(async () => {
-        (platform as any).discoveryReturnedDevices = true;
-        (platform as any).pendingHapCleanup.delete('hap-migrated')
-      })
-
-      await platform.discoverDevices()
-
-      // Only the orphan should have been unregistered in the sweep
-      expect(mockApi.unregisterPlatformAccessories).toHaveBeenCalledOnce()
-      const swept = (mockApi.unregisterPlatformAccessories as any).mock.calls[0][2]
-      expect(swept).toContain(orphan)
-      expect(swept).not.toContain(migrated)
     })
   })
 

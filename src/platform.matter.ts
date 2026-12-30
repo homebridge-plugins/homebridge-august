@@ -62,6 +62,12 @@ export class AugustMatterPlatform extends AugustPlatform {
   // Deferred to avoid leaving users with zero accessories if Matter init fails.
   private readonly pendingHapCleanup: Map<string, PlatformAccessory> = new Map()
 
+  // The locks that August lists and that must not be shown, by the UUID of their HAP accessory
+  private readonly notRegisteredHap: Set<string> = new Set()
+
+  // The saved HAP accessories that the log already named as missing from August's list
+  private readonly missingHintGiven: Set<string> = new Set()
+
   // PubNub unsubscribe functions keyed by accessory UUID.
   // Must be captured from August.subscribe() and called on lock removal to
   // prevent accumulating orphaned PubNub instances (equivalent of the fix in
@@ -135,20 +141,23 @@ export class AugustMatterPlatform extends AugustPlatform {
    * handled during discovery.
    *
    * The normal deferred-cleanup flow handles a staged HAP accessory when Lock()
-   * is called for its UUID: removed when the Matter lock exists, else kept. But if a lock has
-   * been removed from the user's August account entirely, Lock() is never
-   * called for its UUID — leaving the staged HAP accessory registered with
-   * Homebridge indefinitely and the pendingHapCleanup map growing on every
-   * restart.
-   *
-   * After discoverDevices() finishes, any remaining entries in
-   * pendingHapCleanup correspond to locks no longer in the account, so it is
-   * safe to unregister them.
+   * is called for its UUID: removed when the Matter lock exists, else kept. For a
+   * lock that the user excluded, or that is missing from the answer of August,
+   * Lock() is never called.
    */
   override async discoverDevices(): Promise<void> {
     await super.discoverDevices()
     await this.sweepUnhandledHapAccessories()
     await this.removeExcludedMatterLocks()
+  }
+
+  /** Tells if the user excluded a saved lock, by its ID or, as it can be saved without one, by its UUID. */
+  private excludedLocks(uuids: { generate: (lockId: string) => string }): (uuid: string, lockId: unknown) => boolean {
+    // An empty line in the settings is not a lock
+    const excludeLockIds = (this.config.options?.excludeLockIds ?? []).filter(normalizeLockId)
+    const excluded = new Set(excludeLockIds.map(normalizeLockId))
+    const excludedUuids = new Set(excludeLockIds.map(lockId => uuids.generate(lockId)))
+    return (uuid, lockId) => excludedUuids.has(uuid) || excluded.has(normalizeLockId(lockId))
   }
 
   /**
@@ -161,14 +170,9 @@ export class AugustMatterPlatform extends AugustPlatform {
     if (!matterApi) {
       return
     }
-    // An empty line in the settings is not a lock
-    const excludeLockIds = (this.config.options?.excludeLockIds ?? []).filter(normalizeLockId)
-    const excluded = new Set(excludeLockIds.map(normalizeLockId))
-    // A lock can be saved without its ID
-    const excludedUuids = new Set(excludeLockIds.map(lockId => matterApi.uuid.generate(lockId)))
-
+    const isExcluded = this.excludedLocks(matterApi.uuid)
     for (const [uuid, accessory] of [...this.matterAccessories]) {
-      if (!excludedUuids.has(uuid) && !excluded.has(normalizeLockId(accessory.context?.lockId))) {
+      if (!isExcluded(uuid, accessory.context?.lockId)) {
         continue
       }
       await this.warnLog(`${accessory.displayName} is in "Exclude Lock IDs", so its Matter lock is removed.`)
@@ -180,26 +184,25 @@ export class AugustMatterPlatform extends AugustPlatform {
     }
   }
 
+  /**
+   * Remove the saved HomeKit locks that the user excluded or hid, and no others. A lock
+   * that is missing from the answer of August stays: it can be missing by accident, and
+   * a removed lock loses its room and automations. It shows No Response, see
+   * guardRestoredAccessory(), and is still replaced once August lists it again.
+   */
   private async sweepUnhandledHapAccessories(): Promise<void> {
-    if (this.pendingHapCleanup.size === 0) {
-      return
+    const isExcluded = this.excludedLocks(this.api.hap.uuid)
+    for (const [uuid, accessory] of [...this.pendingHapCleanup]) {
+      if (this.notRegisteredHap.has(uuid) || isExcluded(uuid, accessory.context?.lockId)) {
+        await this.warnLog(`${accessory.displayName} is hidden or excluded, so its HomeKit lock is removed.`)
+        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory])
+        this.pendingHapCleanup.delete(uuid)
+      } else if (this.discoveryReturnedDevices && !this.missingHintGiven.has(uuid)) {
+        this.missingHintGiven.add(uuid)
+        await this.warnLog(`August does not list ${accessory.displayName} now. Its HomeKit lock stays, and shows No Response. `
+          + 'If you no longer have this lock, remove it from the cached accessories in the Homebridge UI.')
+      }
     }
-
-    // Only a run that actually got a lock list back is evidence about what is on
-    // the account. discoverDevices() also returns normally when it got a 401 and
-    // asked August for a fresh verification code, having registered nothing - and
-    // sweeping on the back of that removed every one of the owner's locks from
-    // HomeKit, taking their rooms, scenes and automations with them.
-    if (!this.discoveryReturnedDevices) {
-      this.log.debug('Leaving the cached HAP accessories alone: no locks were returned this time')
-      return
-    }
-    const accessories = Array.from(this.pendingHapCleanup.values())
-    this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, accessories)
-    for (const accessory of accessories) {
-      this.log.debug(`Removing unhandled cached HAP accessory (no matching lock found): ${accessory.displayName}`)
-    }
-    this.pendingHapCleanup.clear()
   }
 
   /**
@@ -226,6 +229,7 @@ export class AugustMatterPlatform extends AugustPlatform {
       // subscription, they all need to go together when a lock is hidden or
       // removed from the account.
       await this.tearDownMatterLock(uuid, device.LockName, matterApi)
+      this.notRegisteredHap.add(this.api.hap.uuid.generate(device.lockId))
       await this.debugErrorLog(
         `Unable to Register: ${device.LockName}, Lock ID: ${device.lockId} Check Config to see if is being Hidden.`,
       )

@@ -1,3 +1,9 @@
+## v3.5.8 (Pending Release)
+
+### Changed
+
+- fix(matter): keep a homekit lock that august does not list, unless it is excluded or hidden
+
 ## v3.5.7 (2026-12-29)
 
 ### Changed
