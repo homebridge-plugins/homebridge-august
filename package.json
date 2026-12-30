@@ -58,7 +58,7 @@
   },
   "dependencies": {
     "@homebridge/plugin-ui-utils": "^2.3.1",
-    "august-yale": "^1.2.11",
+    "august-yale": "^1.2.12",
     "rxjs": "^7.8.2"
   },
   "devDependencies": {

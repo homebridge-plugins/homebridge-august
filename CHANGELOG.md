@@ -3,6 +3,7 @@
 ### Changed
 
 - fix(matter): keep a homekit lock that august does not list, unless it is excluded or hidden
+- fix: hide the august account id in the debug log, with august-yale 1.2.12
 
 ## v3.5.7 (2026-12-29)
 
