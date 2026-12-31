@@ -1,19 +1,22 @@
+<script setup lang="ts">
+import { UiCard } from '@bwp91/plugin-ui-kit'
+</script>
+
 <template>
-  <p class="lead text-center">
-    To get started link your August Account:
-  </p>
-  <ol>
-    <li class="mb-3">
-      Input your August <strong>E-mail/Phone Number</strong> into the August Account Info.
-    </li>
-    <li class="mb-3">
-      Restart Homebridge to receive an August <strong>Validate Code</strong>.
-    </li>
-    <li class="mb-3">
-      Input your <strong>Validate Code</strong> into the August Account Info.
-    </li>
-    <li class="mb-3">
-      Finally <strong>Restart</strong> Homebridge.
-    </li>
-  </ol>
+  <UiCard title="How to Link Your Account">
+    <ol class="uk-steps">
+      <li>
+        Enter your August <strong>email or phone number</strong> in the August Account Info.
+      </li>
+      <li>
+        Restart Homebridge to receive a <strong>verification code</strong> from August.
+      </li>
+      <li>
+        Enter your <strong>verification code</strong> in the August Account Info.
+      </li>
+      <li>
+        Restart Homebridge again.
+      </li>
+    </ol>
+  </UiCard>
 </template>

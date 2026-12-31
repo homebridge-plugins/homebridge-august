@@ -66,11 +66,11 @@ describe('the locks in the settings', () => {
   it('hide with hide_device, and show again without it', async () => {
     const { click, host } = await open()
     await click('My Devices')
-    await click('Hide this device from HomeKit')
+    await click('Hide this device from Apple Home')
     expect(host.save()[0].options.devices).toEqual([
       { ...sample.config.options.devices[0], hide_device: true },
     ])
-    await click('Show this device in HomeKit')
+    await click('Show this device in Apple Home')
     expect(host.save()[0].options.devices).toEqual(sample.config.options.devices)
   })
 

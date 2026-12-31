@@ -1,4 +1,4 @@
-import { definePluginUi, devicesTab, settingsTab, supportTab } from '@bwp91/plugin-ui-kit'
+import { definePluginUi, deviceFields, devicesTab, EXTERNAL_NOTE, settingsTab, supportTab } from '@bwp91/plugin-ui-kit'
 
 import logo from '../branding/Homebridge_x_August.svg'
 import Intro from './Intro.vue'
@@ -13,21 +13,14 @@ export default definePluginUi({
   tabs: [
     settingsTab(),
     devicesTab({
-      fields: [
-        {
-          label: 'Lock ID',
-          value: device => device.context.lockId,
-        },
-        {
-          label: 'Model',
-          value: device => device.context.model,
-        },
-        {
-          label: 'Firmware Version',
-          value: device => device.context.firmwareRevision,
-        },
-      ],
-      note: 'External Accessories Will Not Display Here.',
+      fields: deviceFields({
+        id: device => device.context.lockId,
+        // The name that it has in the settings
+        idLabel: 'Lock ID',
+        model: device => device.context.model,
+        firmware: device => device.context.firmwareRevision,
+      }),
+      note: EXTERNAL_NOTE,
       config: {
         lists: ['options.devices'],
         idKey: 'lockId',
