@@ -7,7 +7,6 @@ Guidance for AI coding agents working in this repository. The fuller version of 
 - Build: `npm run build` (`rimraf ./dist` → `tsc` → copy plugin UI html). All steps are required for a working package.
 - Lint: `npm run lint` (`eslint . --max-warnings=0`, CI fails on warnings); `npm run lint:fix` to autofix.
 - Test: `npm test` (vitest, test files in `test/`).
-- Local dev loop: `npm run watch` (rebuild + restart `homebridge -U ./test/hbConfig -D` on changes; `./test/hbConfig` is gitignored, create locally).
 
 ## Key architecture facts
 
