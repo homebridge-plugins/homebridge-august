@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-- `npm run build` — `rimraf ./dist && tsc && npm run plugin-ui`. The `plugin-ui` step rsyncs `src/homebridge-ui/public/index.html` into `dist/` (the UI server itself is TypeScript and compiled by `tsc`). Skipping it produces a broken published package.
+- `npm run build` — `rimraf ./dist && tsc && npm run plugin-ui`. The `plugin-ui` step makes the settings page out of the `ui` folder with `@bwp91/plugin-ui-kit`, and puts it into `dist/` (the UI server itself is TypeScript and compiled by `tsc`). Skipping it produces a broken published package.
 - `npm run lint` — ESLint over the whole repo with `--max-warnings=0`. CI fails on any warning. `npm run lint:fix` to autofix.
 - `npm test` — vitest, test files live in `test/` (configured in `vitest.config.ts`). `npm run test:watch` and `npm run test-coverage` also available.
 - `npm run watch` — build, `npm link`, then `nodemon`: recompiles and restarts `homebridge -U ./test/hbConfig -D` on `src/**/*.ts` changes. `./test/hbConfig` is gitignored; create it locally with a `config.json` containing August credentials.
