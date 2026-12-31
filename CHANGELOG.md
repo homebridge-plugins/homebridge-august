@@ -1,3 +1,9 @@
+## v3.5.9 (Pending Release)
+
+### Changed
+
+- fix(ui): show the same logo on the settings page as in the readme
+
 ## v3.5.8 (2026-12-30)
 
 ### Changed
